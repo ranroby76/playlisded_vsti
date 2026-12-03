@@ -66,6 +66,7 @@ jobs:
             --report "$RUNNER_TEMP/report.txt" --snapshot "$RUNNER_TEMP/snap.png" \
             --turned "$M/turned.mp4" "$M/upright.mp4" \
             "$M/tone.wav" "$M/tone.aiff" "$M/tone.mp3" "$M/tone.m4a" "$M/tone.mp4" "$M/tone.mov"
+          grep -q "^ALL PASSED" "$RUNNER_TEMP/report.txt"
 
       - name: Validate the AU
         run: |
@@ -75,12 +76,18 @@ jobs:
           mkdir -p ~/Library/Audio/Plug-Ins/Components
           cp -R "$AU" ~/Library/Audio/Plug-Ins/Components/
           killall -9 AudioComponentRegistrar || true
-          auval -v aumu Pl2d Fana
+          auval -v aumu Pl2d Fana > "$RUNNER_TEMP/auval.txt" 2>&1 || { cat "$RUNNER_TEMP/auval.txt"; exit 1; }
+          cat "$RUNNER_TEMP/auval.txt"
+          grep -q "AU VALIDATION SUCCEEDED" "$RUNNER_TEMP/auval.txt"
 
       - name: Reports
         if: always()
         run: |
-          cat "$RUNNER_TEMP/report.txt" || true
+          cd "$RUNNER_TEMP" && touch report.txt auval.txt
+          cat report.txt
+          echo "::notice title=Test::$(uname -m), macOS $(sw_vers -productVersion): $(grep -c "  PASS " report.txt) passed, $(grep -c "  FAIL " report.txt) failed. auval: $(grep -c "AU VALIDATION SUCCEEDED" auval.txt) success"
+          echo "::notice title=Report::$(perl -0pe 's/%/%25/g; s///g; s/
+/%0A/g' report.txt)"
           find ~/Library -name "Playlisted*Log*" -exec sh -c 'echo "== $1"; tail -100 "$1"' _ {} \; 2>/dev/null || true
           ls -t ~/Library/Logs/DiagnosticReports 2>/dev/null | head || true
 
@@ -91,5 +98,6 @@ jobs:
           if-no-files-found: ignore
           path: |
             ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/auval.txt
             ${{ runner.temp }}/snap.png
             ~/Library/Logs/DiagnosticReports/*
