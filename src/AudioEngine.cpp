@@ -4,89 +4,56 @@
     AudioEngine.cpp
     Playlisted2
 
-    FIX: Removed ipc.initialize() from processPluginBlock (audio thread).
-         Memory-mapped file ops on the real-time thread cause glitches.
-    FIX: terminateEngine() now waits for graceful quit before killing,
-         and handles the macOS /usr/bin/open process tracking issue.
-    FIX: Cleans up shared memory file on shutdown.
-    FIX: Desktop diagnostic logging for launch debugging.
-    FIX: Wide-char API for Unicode path detection on Windows.
-
   ==============================================================================
 */
 
 #include "AudioEngine.h"
 #include "AppLogger.h"
-#include <fstream>
+#include "RegistrationManager.h"
 
 #if JUCE_WINDOWS
     #include <windows.h>
 #elif JUCE_MAC
     #include <dlfcn.h>
-    #include <signal.h>
 #endif
 
 using namespace juce;
 
-// ==============================================================================
-// Desktop diagnostic log
-// ==============================================================================
-static void logLaunchDiag(const juce::String& text)
-{
-    auto desktop = juce::File::getSpecialLocation(juce::File::userDesktopDirectory);
-    auto logFile = desktop.getChildFile("Playlisted_LaunchDiag.txt");
-    
-    std::ofstream stream(logFile.getFullPathName().toStdString(), std::ios::app);
-    if (stream.is_open())
-    {
-        auto time = juce::Time::getCurrentTime().toString(true, true, true, true);
-        stream << "[" << time.toStdString() << "] " << text.toStdString() << std::endl;
-    }
-}
-
 AudioEngine::AudioEngine()
 {
-    formatManager.registerBasicFormats();
     remotePlayer = std::make_unique<RemotePlayerFacade>(ipc);
-    
-    logLaunchDiag("=== AudioEngine constructor called ===");
-    
-    launchEngine();
-    startTimer(200); 
+
+    if (!ipc.createSession())
+        LOG_ERROR("AudioEngine: could not create the shared memory session");
+
+    startTimer(200);
 }
 
 AudioEngine::~AudioEngine()
 {
     stopTimer();
-    stopAllPlayback();
+    masterReference.clear();
     terminateEngine();
-    cleanupSharedMemory();
 }
 
-// FIX: Remove stale shared memory file
-void AudioEngine::cleanupSharedMemory()
-{
-    auto tempDir = juce::File::getSpecialLocation(juce::File::tempDirectory);
-    auto sharedFile = tempDir.getChildFile("Playlisted2_SharedMem_v4.dat");
-    if (sharedFile.existsAsFile())
-    {
-        sharedFile.deleteFile();
-    }
-}
+// ==============================================================================
+// PITCH
+// ==============================================================================
 
 void AudioEngine::setPitchSemitones(int semitones)
 {
+    currentPitchFactor = std::pow(2.0f, (float)semitones / 12.0f);
     currentPitchSemitones = semitones;
-    currentPitchFactor = std::pow(2.0f, semitones / 12.0f);
 }
 
 void AudioEngine::processPitchShift(juce::AudioBuffer<float>& buffer)
 {
-    if (currentPitchSemitones == 0) return;
-
-    const int numSamples = buffer.getNumSamples();
-    const int numChannels = buffer.getNumChannels();
     const int bufferLen = pitchDelayBuffer.getNumSamples();
+    if (currentPitchSemitones.load() == 0 || bufferLen <= pitchWindowSize) return;
+
+    const float pitchFactor = currentPitchFactor.load();
+    const int numSamples = buffer.getNumSamples();
+    const int numChannels = jmin(buffer.getNumChannels(), pitchDelayBuffer.getNumChannels());
     const int windowSize = pitchWindowSize;
 
     for (int ch = 0; ch < numChannels; ++ch)
@@ -95,7 +62,6 @@ void AudioEngine::processPitchShift(juce::AudioBuffer<float>& buffer)
         auto* delayData = pitchDelayBuffer.getWritePointer(ch);
         
         int localWrite = pitchWritePos;
-        float localRead = pitchReadPos;
 
         for (int i = 0; i < numSamples; ++i)
         {
@@ -103,15 +69,15 @@ void AudioEngine::processPitchShift(juce::AudioBuffer<float>& buffer)
             delayData[localWrite] = inputSample;
             localWrite = (localWrite + 1) % bufferLen;
 
-            float phase = pitchCrossfade + ((float)i * (1.0f - currentPitchFactor) / (float)windowSize);
+            float phase = pitchCrossfade + ((float)i * (1.0f - pitchFactor) / (float)windowSize);
             phase = phase - std::floor(phase);
 
             float delaySamples = phase * (float)windowSize;
             float rA = (float)localWrite - delaySamples;
             if (rA < 0) rA += bufferLen;
 
-            int iA = (int)rA;
-            float fracA = rA - iA;
+            int iA = (int)rA % bufferLen;
+            float fracA = rA - (int)rA;
             float sA = delayData[iA] * (1.0f - fracA) + delayData[(iA + 1) % bufferLen] * fracA;
 
             float phaseB = phase + 0.5f;
@@ -120,8 +86,8 @@ void AudioEngine::processPitchShift(juce::AudioBuffer<float>& buffer)
 
             float rB = (float)localWrite - delaySamplesB;
             if (rB < 0) rB += bufferLen;
-            int iB = (int)rB;
-            float fracB = rB - iB;
+            int iB = (int)rB % bufferLen;
+            float fracB = rB - (int)rB;
             float sB = delayData[iB] * (1.0f - fracB) + delayData[(iB + 1) % bufferLen] * fracB;
 
             float gainA = 1.0f - std::abs(2.0f * phase - 1.0f);
@@ -133,360 +99,411 @@ void AudioEngine::processPitchShift(juce::AudioBuffer<float>& buffer)
         if (ch == numChannels - 1)
         {
             pitchWritePos = localWrite;
-            float phaseIncrement = (1.0f - currentPitchFactor) / (float)windowSize;
+            float phaseIncrement = (1.0f - pitchFactor) / (float)windowSize;
             pitchCrossfade += phaseIncrement * numSamples;
             pitchCrossfade = pitchCrossfade - std::floor(pitchCrossfade);
         }
     }
 }
 
+// ==============================================================================
+// ENGINE PROCESS
+// ==============================================================================
+
 void AudioEngine::timerCallback()
 {
-    if (!ipc.isConnected()) 
+    ipc.beatPlugin();
+    superviseEngine();
+    remotePlayer->updateStatus();
+}
+
+void AudioEngine::ensureEngineRunning()
+{
+    engineWanted = true;
+
+    if (!ipc.isConnected())
     {
-        if (startupRetries < 20)
-        {
-            // FIX: IPC initialization happens here (timer thread), NOT on audio thread
-            ipc.initialize();
-            if (!engineProcess.isRunning())
-            {
-                launchEngine();
-            }
-            startupRetries++;
-        }
-    }
-    else 
-    {
-        if (getTimerInterval() != 40) startTimer(40);
-        if (startupRetries < 999) 
-        {
-             showVideoWindow();
-             startupRetries = 999; 
-        }
-        remotePlayer->updateStatus();
-        sendHeartbeat();
+        // A user action: give an engine that previously failed a fresh set of attempts
+        if (launchAttempts >= maxLaunchAttempts)
+            launchAttempts = 0;
+
+        if (getTimerInterval() != 40)
+            startTimer(40);
+
+        superviseEngine();
     }
 }
 
-void AudioEngine::sendHeartbeat()
+bool AudioEngine::isEngineProcessGone()
 {
-    if (!ipc.isConnected()) return;
-    juce::DynamicObject::Ptr o = new juce::DynamicObject();
-    o->setProperty("type", "heartbeat");
-    ipc.sendCommand(JSON::toString(var(o.get())));
+    const auto now = Time::getMillisecondCounter();
+    const auto beat = ipc.getEngineHeartbeat();
+
+    if (beat != lastEngineBeat)
+    {
+        lastEngineBeat = beat;
+        lastEngineBeatTime = now;
+    }
+
+    if (launchedIndirectly)
+        return now - lastEngineBeatTime > 15000;
+
+    return !engineProcess.isRunning();
+}
+
+void AudioEngine::superviseEngine()
+{
+    const auto now = Time::getMillisecondCounter();
+
+    if (ipc.isConnected())
+    {
+        if (isEngineProcessGone())
+        {
+            LOG_ERROR("AudioEngine: the engine process died");
+            ipc.resetForNewEngine();
+        }
+        else
+        {
+            if (!engineWasConnected)
+            {
+                engineWasConnected = true;
+                connectedTime = now;
+                engineConnected();
+            }
+            else if (launchAttempts > 0 && now - connectedTime > 30000)
+            {
+                launchAttempts = 0; // stable
+            }
+
+            return;
+        }
+    }
+
+    engineWasConnected = false;
+
+    if (!engineWanted || !ipc.isMapped() || launchAttempts >= maxLaunchAttempts)
+        return;
+
+    if (launchAttempts > 0)
+    {
+        const auto elapsed = now - lastLaunchTime;
+
+        // Still starting up (the OS may be verifying the executable for the first time)
+        if (elapsed < 2000) return;
+        if ((launchedIndirectly || engineProcess.isRunning()) && elapsed < 20000) return;
+    }
+
+    launchEngine();
+}
+
+File AudioEngine::findEngineExecutable() const
+{
+    Array<File> candidates;
+
+   #if JUCE_WINDOWS
+    HMODULE hModule = nullptr;
+    static int dummyAnchor = 0;
+
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCWSTR)&dummyAnchor, &hModule))
+    {
+        HeapBlock<wchar_t> path(32768);
+
+        if (GetModuleFileNameW(hModule, path, 32768) > 0)
+            candidates.add(File(String(path.get())).getSiblingFile("PlaylistedEngine.exe"));
+    }
+
+    candidates.add(File::getSpecialLocation(File::currentApplicationFile).getSiblingFile("PlaylistedEngine.exe"));
+
+   #elif JUCE_MAC
+    Dl_info info;
+    static int dummyAnchor = 0;
+
+    if (dladdr((void*)&dummyAnchor, &info) != 0)
+    {
+        // <plugin bundle>/Contents/MacOS/Playlisted2
+        const auto contents = File(String::fromUTF8(info.dli_fname)).getParentDirectory().getParentDirectory();
+        const String appPath = "PlaylistedEngine.app/Contents/MacOS/PlaylistedEngine";
+
+        candidates.add(contents.getChildFile("Resources").getChildFile(appPath));
+        candidates.add(contents.getChildFile("Helpers").getChildFile(appPath));
+    }
+   #endif
+
+    for (auto& f : candidates)
+    {
+        if (f.existsAsFile())
+            return f;
+
+        LOG_WARNING("AudioEngine: no engine at " + f.getFullPathName());
+    }
+
+    return {};
 }
 
 void AudioEngine::launchEngine()
 {
-    if (engineProcess.isRunning()) return;
-    File engineExe;
-    File pluginDir;
+    const auto engineExe = findEngineExecutable();
 
-    logLaunchDiag("launchEngine() called");
+    ++launchAttempts;
+    lastLaunchTime = Time::getMillisecondCounter();
+    launchedIndirectly = false;
 
-    #if JUCE_WINDOWS
-        HMODULE hModule = NULL;
-        static int dummyAnchor = 0; 
-        if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | 
-                               GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                               (LPCWSTR)&dummyAnchor, &hModule))
-        {
-            wchar_t wpath[MAX_PATH];
-            if (GetModuleFileNameW(hModule, wpath, MAX_PATH))
-            {
-                pluginDir = File(String(wpath)).getParentDirectory();
-                logLaunchDiag("GetModuleFileNameW found plugin DLL at: " + pluginDir.getFullPathName());
-            }
-            else
-            {
-                logLaunchDiag("GetModuleFileNameW FAILED, error: " + String((int)GetLastError()));
-            }
-        }
-        else
-        {
-            logLaunchDiag("GetModuleHandleExW FAILED, error: " + String((int)GetLastError()));
-        }
-        engineExe = pluginDir.getChildFile("PlaylistedEngine.exe");
-        logLaunchDiag("Looking for engine at: " + engineExe.getFullPathName());
-        logLaunchDiag("Exists: " + String(engineExe.existsAsFile() ? "YES" : "NO"));
-        
-    #elif JUCE_MAC
-        Dl_info info;
-        static int dummyAnchor = 0; 
-        if (dladdr((void*)&dummyAnchor, &info))
-        {
-            pluginDir = File(info.dli_fname).getParentDirectory();
-            logLaunchDiag("dladdr found plugin at: " + pluginDir.getFullPathName());
-            LOG_INFO("AudioEngine: dladdr found plugin at: " + pluginDir.getFullPathName());
-        }
-        else
-        {
-            logLaunchDiag("dladdr FAILED");
-        }
-        
-        engineExe = pluginDir.getChildFile("PlaylistedEngine");
-        logLaunchDiag("Looking for engine at: " + engineExe.getFullPathName() + " exists: " + String(engineExe.existsAsFile() ? "YES" : "NO"));
-        
-        if (!engineExe.existsAsFile())
-        {
-            File resourcesDir = pluginDir.getParentDirectory().getChildFile("Resources");
-            engineExe = resourcesDir.getChildFile("PlaylistedEngine");
-            logLaunchDiag("Trying Resources path: " + engineExe.getFullPathName() + " exists: " + String(engineExe.existsAsFile() ? "YES" : "NO"));
-            LOG_INFO("AudioEngine: Trying Resources path: " + engineExe.getFullPathName());
-        }
-    #endif
-
-    // Fallback: look next to the DAW executable
-    if (!engineExe.existsAsFile())
+    if (engineExe == File())
     {
-        File hostFile = File::getSpecialLocation(File::currentApplicationFile);
-        logLaunchDiag("Primary path failed. Host app: " + hostFile.getFullPathName());
-        
-        #if JUCE_WINDOWS
-            File siblingExe = hostFile.getSiblingFile("PlaylistedEngine.exe");
-        #else
-            File siblingExe = hostFile.getSiblingFile("PlaylistedEngine");
-        #endif
-        
-        logLaunchDiag("Trying sibling: " + siblingExe.getFullPathName() + " exists: " + String(siblingExe.existsAsFile() ? "YES" : "NO"));
-        
-        if (siblingExe.existsAsFile())
-        {
-            engineExe = siblingExe;
-        }
+        LOG_ERROR("AudioEngine: CRITICAL - PlaylistedEngine was not found");
+        launchAttempts = maxLaunchAttempts;
+        return;
     }
 
-    if (engineExe.existsAsFile())
+    if (engineProcess.isRunning())
+        engineProcess.kill();
+
+    ipc.resetForNewEngine();
+    lastEngineBeat = ipc.getEngineHeartbeat();
+    lastEngineBeatTime = lastLaunchTime;
+
+    StringArray args;
+
+   #if JUCE_MAC
+    // Run the engine directly, so that macOS treats it as part of the host and it inherits the
+    // host's permission to read the user's files. Going through LaunchServices ("open") makes it
+    // an app with no permissions of its own, so that is only the last resort.
+    if (launchAttempts == maxLaunchAttempts)
     {
-        LOG_INFO("AudioEngine: Launching External Process: " + engineExe.getFullPathName());
-        logLaunchDiag("LAUNCHING: " + engineExe.getFullPathName());
-        
-        #if JUCE_MAC
-            engineExe.setExecutePermission(true);
-        #endif
-        
-        // FIX: Store the engine path for terminate fallback on macOS
-        engineExePath = engineExe.getFullPathName();
-        
-        #if JUCE_WINDOWS
-            String launchCmd = "\"" + engineExe.getFullPathName() + "\"";
-        #elif JUCE_MAC
-            String launchCmd = "/usr/bin/open -a \"" + engineExe.getFullPathName() + "\"";
-        #else
-            String launchCmd = engineExe.getFullPathName();
-        #endif
-        
-        logLaunchDiag("Launch command: " + launchCmd);
-        
-        bool started = engineProcess.start(launchCmd);
-        
-        if (started)
-        {
-            LOG_INFO("AudioEngine: Process started successfully.");
-            logLaunchDiag("Process started SUCCESSFULLY");
-            ipc.initialize();
-        }
-        else
-        {
-            LOG_ERROR("AudioEngine: Failed to start process!");
-            logLaunchDiag("Process start FAILED");
-            
-            #if JUCE_MAC
-                logLaunchDiag("Trying direct launch as fallback...");
-                String directCmd = "\"" + engineExe.getFullPathName() + "\"";
-                started = engineProcess.start(directCmd);
-                if (started)
-                {
-                    logLaunchDiag("Direct launch SUCCEEDED");
-                    ipc.initialize();
-                }
-                else
-                {
-                    logLaunchDiag("Direct launch also FAILED");
-                }
-            #endif
-        }
+        launchedIndirectly = true;
+        args.addArray({ "/usr/bin/open", "-n", "-a",
+                        engineExe.getParentDirectory().getParentDirectory().getParentDirectory().getFullPathName(),
+                        "--args" });
     }
     else
+   #endif
     {
-        LOG_ERROR("AudioEngine: CRITICAL - Could not find PlaylistedEngine executable at " + pluginDir.getFullPathName());
-        logLaunchDiag("CRITICAL: Engine exe NOT FOUND. pluginDir=" + pluginDir.getFullPathName());
-        logLaunchDiag("--- Search path dump ---");
-        #if JUCE_WINDOWS
-            logLaunchDiag("  Expected: " + pluginDir.getChildFile("PlaylistedEngine.exe").getFullPathName());
-        #else
-            logLaunchDiag("  Expected: " + pluginDir.getChildFile("PlaylistedEngine").getFullPathName());
-        #endif
-        logLaunchDiag("  Host app: " + File::getSpecialLocation(File::currentApplicationFile).getFullPathName());
-        logLaunchDiag("  Current dir: " + File::getCurrentWorkingDirectory().getFullPathName());
+        args.add(engineExe.getFullPathName());
     }
+
+    args.add(IPCConfig::CommandLineFlag);
+    args.add(ipc.getSessionFile().getFullPathName());
+
+    LOG_INFO("AudioEngine: launching (attempt " + String(launchAttempts) + "): " + args.joinIntoString(" "));
+
+    // No output streams: nobody reads the pipe, and the engine would block once it filled up
+    if (!engineProcess.start(args, 0))
+        LOG_ERROR("AudioEngine: failed to start the engine process");
+}
+
+void AudioEngine::engineConnected()
+{
+    LOG_INFO("AudioEngine: engine connected");
+
+    sendCurrentTrack();
+
+    if (playWhenConnected)
+        remotePlayer->play();
+
+    playWhenConnected = false;
+    remotePlayer->showWindow();
+}
+
+void AudioEngine::terminateEngine()
+{
+    if (ipc.isConnected())
+    {
+        remotePlayer->stop();
+        remotePlayer->quit();
+
+        for (int i = 0; i < 100; ++i)
+        {
+            if (launchedIndirectly ? !ipc.isConnected() : !engineProcess.isRunning())
+                return;
+
+            Thread::sleep(20);
+        }
+
+        LOG_WARNING("AudioEngine: the engine did not quit by itself");
+    }
+
+    if (engineProcess.isRunning())
+        engineProcess.kill();
+}
+
+String AudioEngine::getProblemDescription() const
+{
+    if (!ipc.isMapped())
+        return "Could not create the media engine's shared memory";
+
+    if (engineWanted && !ipc.isConnected() && launchAttempts >= maxLaunchAttempts
+        && Time::getMillisecondCounter() - lastLaunchTime > 20000)
+        return "The media engine could not be started - please reinstall Playlisted2";
+
+    if (currentPath.isNotEmpty() && ipc.isConnected()
+        && ipc.getLoadResultId() == currentLoadId && !ipc.getLoadSucceeded())
+        return "Cannot play: " + File::createFileWithoutCheckingPath(currentPath).getFileName();
+
+    return {};
+}
+
+// ==============================================================================
+// TRANSPORT
+// ==============================================================================
+
+void AudioEngine::sendCurrentTrack()
+{
+    if (currentPath.isNotEmpty())
+        remotePlayer->loadFile(currentPath, currentVolume, currentRate, currentLoadId);
+}
+
+void AudioEngine::loadTrack(const PlaylistItem& item)
+{
+    // Restored projects can hold more tracks than free mode may use
+    for (size_t i = 0; i < playlist.size(); ++i)
+    {
+        if (&playlist[i] == &item && !RegistrationManager::getInstance().isTrackAllowed((int)i))
+        {
+            unloadTrack();
+            return;
+        }
+    }
+
+    currentPath = item.filePath;
+    currentVolume = item.volume;
+    currentRate = item.playbackSpeed;
+    ++currentLoadId;
+    playWhenConnected = false;
+    setPitchSemitones(item.pitchSemitones);
+
+    ensureEngineRunning();
+    if (engineWasConnected) sendCurrentTrack(); // otherwise engineConnected() sends it
+}
+
+void AudioEngine::unloadTrack()
+{
+    currentPath.clear();
+    playWhenConnected = false;
+    remotePlayer->unload();
+}
+
+void AudioEngine::play()
+{
+    if (currentPath.isEmpty()) return;
+
+    ensureEngineRunning();
+
+    if (engineWasConnected) remotePlayer->play();
+    else                    playWhenConnected = currentPath.isNotEmpty();
+}
+
+void AudioEngine::pause()
+{
+    playWhenConnected = false;
+    remotePlayer->pause();
+}
+
+void AudioEngine::stopAllPlayback()
+{
+    playWhenConnected = false;
+    remotePlayer->stop();
+}
+
+void AudioEngine::setTrackVolume(float volume)
+{
+    currentVolume = volume;
+    remotePlayer->setVolume(volume);
+}
+
+void AudioEngine::setTrackRate(float rate)
+{
+    currentRate = rate;
+    remotePlayer->setRate(rate);
 }
 
 void AudioEngine::showVideoWindow()
 {
-    if (!ipc.isConnected())
-    {
-        if (!engineProcess.isRunning()) launchEngine();
-        return;
-    }
-    juce::DynamicObject::Ptr o = new juce::DynamicObject();
-    o->setProperty("type", "show_window");
-    ipc.sendCommand(JSON::toString(var(o.get())));
+    ensureEngineRunning();
+    remotePlayer->showWindow(); // engineConnected() also does this
 }
 
-void AudioEngine::terminateEngine() 
-{
-    // Step 1: Send quit command for graceful shutdown
-    if (ipc.isConnected())
-    {
-        juce::DynamicObject::Ptr o = new juce::DynamicObject();
-        o->setProperty("type", "quit");
-        ipc.sendCommand(JSON::toString(var(o.get())));
-        
-        // FIX: Wait up to 2 seconds for graceful shutdown instead of just 100ms
-        for (int i = 0; i < 20; ++i)
-        {
-            Thread::sleep(100);
-            if (!engineProcess.isRunning())
-            {
-                logLaunchDiag("Engine quit gracefully after " + String((i + 1) * 100) + "ms");
-                return;
-            }
-        }
-        logLaunchDiag("Engine did not quit gracefully after 2s, force killing...");
-    }
-    
-    // Step 2: Force kill via ChildProcess handle
-    if (engineProcess.isRunning())
-    {
-        engineProcess.kill();
-        Thread::sleep(100);
-    }
-    
-    // Step 3: macOS fallback — if we used /usr/bin/open, the ChildProcess handle
-    // tracks the 'open' command, not the actual engine. Use killall as last resort.
-    #if JUCE_MAC
-    {
-        // Check if engine is still running by looking for the process
-        juce::ChildProcess check;
-        if (check.start("pgrep -x PlaylistedEngine"))
-        {
-            juce::String output = check.readAllProcessOutput();
-            if (output.trim().isNotEmpty())
-            {
-                logLaunchDiag("Engine still running after kill(), using killall...");
-                juce::ChildProcess killer;
-                killer.start("killall PlaylistedEngine");
-                killer.waitForProcessToFinish(1000);
-            }
-        }
-    }
-    #endif
-}
+// ==============================================================================
+// AUDIO
+// ==============================================================================
 
 void AudioEngine::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
-    ipcBuffer.setSize(2, samplesPerBlock);
+    ipcBuffer.setSize(2, jmax(1, samplesPerBlock));
     
     pitchDelayBuffer.setSize(2, 16384);
     pitchDelayBuffer.clear();
     pitchWritePos = 0;
-    pitchReadPos = 0.0f;
     pitchCrossfade = 0.0f;
     
-    // FIX: IPC init only if not already connected (NOT on audio thread path)
-    if (!ipc.isConnected())
-    {
-        ipc.initialize();
-    }
-    
-    // Send DAW sample rate to engine via shared memory
-    ipc.setDawSampleRate(static_cast<int>(sampleRate));
-    logLaunchDiag("prepareToPlay: DAW sampleRate=" + String(sampleRate) + " blockSize=" + String(samplesPerBlock));
-    
-    if (ipc.isConnected())
-    {
-        ipc.flushAudioBuffer();
-    }
-    
-    showVideoWindow();
+    // The session exists from construction, so this reaches the engine whenever it starts
+    ipc.setDawFormat(roundToInt(sampleRate), samplesPerBlock);
+    ipc.discardQueuedAudio();
 }
 
 void AudioEngine::releaseResources() 
 {
-    ipcBuffer.setSize(0, 0);
-    pitchDelayBuffer.setSize(0, 0);
+    ipcBuffer.setSize(2, 0);
+    pitchDelayBuffer.setSize(2, 0);
 }
 
 void AudioEngine::processPluginBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     const int numSamples = buffer.getNumSamples();
-    if (ipcBuffer.getNumSamples() < numSamples)
-        ipcBuffer.setSize(2, numSamples);
 
     buffer.clear();
-
+    ipc.beatPlugin();
     handleMidi(midiMessages);
 
-    // FIX: Do NOT call ipc.initialize() here — this is the real-time audio thread.
-    // Memory-mapped file operations can block and cause audio glitches.
-    // IPC initialization is handled by the timer thread in timerCallback().
-    
-    if (ipc.isConnected())
-    {
-        ipcBuffer.clear();
-        ipc.popAudio(ipcBuffer);
-        
-        for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
-        {
-            if (ch < 2) 
-            {
-                buffer.copyFrom(ch, 0, ipcBuffer, ch, 0, numSamples);
-            }
-        }
-        
-        processPitchShift(buffer);
-    }
+    if (numSamples == 0 || !ipc.isConnected()) return;
+
+    if (ipcBuffer.getNumSamples() < numSamples)
+        ipcBuffer.setSize(2, numSamples, false, false, true);
+
+    // Exactly this block's length: hosts may deliver blocks shorter than they announced
+    ipc.popAudio(ipcBuffer, numSamples);
+
+    for (int ch = 0; ch < jmin(2, buffer.getNumChannels()); ++ch)
+        buffer.copyFrom(ch, 0, ipcBuffer, ch, 0, numSamples);
+
+    processPitchShift(buffer);
 }
 
+// Audio thread: only bumps atomic counters in shared memory, the engine polls them every ms
 void AudioEngine::handleMidi(juce::MidiBuffer& midiMessages)
 {
     for (const auto metadata : midiMessages)
     {
-        auto message = metadata.getMessage();
+        const auto message = metadata.getMessage();
+
         if (message.isNoteOn())
         {
-            int note = message.getNoteNumber();
-            if (note == 15)
+            switch (message.getNoteNumber())
             {
-                if (remotePlayer->isPlaying()) remotePlayer->pause();
-                else remotePlayer->play();
-            }
-            else if (note == 16)
-            {
-                stopAllPlayback();
-            }
-            else if (note == 17)
-            {
-                showVideoWindow();
+                case 15: ipc.triggerPlayToggle(); break;
+                case 16: ipc.triggerStop();       break;
+                case 17: ipc.triggerShowWindow(); break;
+                default: break;
             }
         }
     }
 }
 
-void AudioEngine::stopAllPlayback()
-{
-    if (remotePlayer) remotePlayer->stop();
-}
-
-void AudioEngine::updateCrossfadeState()
-{
-    if (remotePlayer) remotePlayer->updateStatus();
-}
+// ==============================================================================
+// STATE
+// ==============================================================================
 
 XmlElement* AudioEngine::getStateXml()
 {
+    {
+        const ScopedLock sl(pendingStateLock);
+        if (pendingState != nullptr)
+            return new XmlElement(*pendingState);
+    }
+
     auto* xml = new XmlElement("OnStageState");
+    xml->setAttribute("active", activeTrackIndex);
+
     auto* playlistXml = new XmlElement("Playlist");
     for (const auto& item : playlist)
     {
@@ -507,9 +524,42 @@ XmlElement* AudioEngine::getStateXml()
 void AudioEngine::setStateXml(const XmlElement* xml)
 {
     if (!xml) return;
+
+    // The playlist belongs to the message thread (the open editor refers to its items),
+    // but hosts may restore state from any thread.
+    if (MessageManager::existsAndIsCurrentThread())
+    {
+        applyState(*xml);
+        return;
+    }
+
+    auto copy = std::make_shared<XmlElement>(*xml);
+
+    {
+        const ScopedLock sl(pendingStateLock);
+        pendingState = copy;
+    }
+
+    MessageManager::callAsync([weakThis = WeakReference<AudioEngine>(this), copy]
+    {
+        if (auto* engine = weakThis.get())
+        {
+            {
+                const ScopedLock sl(engine->pendingStateLock);
+                if (engine->pendingState != copy) return; // superseded by a newer state
+                engine->pendingState.reset();
+            }
+
+            engine->applyState(*copy);
+        }
+    });
+}
+
+void AudioEngine::applyState(const XmlElement& xml)
+{
     playlist.clear();
     
-    if (auto* playlistXml = xml->getChildByName("Playlist"))
+    if (auto* playlistXml = xml.getChildByName("Playlist"))
     {
         for (auto* itemXml : playlistXml->getChildIterator())
         {
@@ -518,19 +568,25 @@ void AudioEngine::setStateXml(const XmlElement* xml)
             item.title = itemXml->getStringAttribute("title");
             item.volume = (float)itemXml->getDoubleAttribute("vol", 1.0);
             item.pitchSemitones = itemXml->getIntAttribute("pitch", 0);
-            item.playbackSpeed = (float)itemXml->getDoubleAttribute("speed", 1.0);
+            item.playbackSpeed = jlimit(0.1f, 2.1f, (float)itemXml->getDoubleAttribute("speed", 1.0));
             item.transitionDelaySec = itemXml->getIntAttribute("delay", 0);
             item.isCrossfade = itemXml->getBoolAttribute("xfade", false);
             playlist.push_back(item);
         }
     }
 
-    if (!playlist.empty())
+    if (playlist.empty())
     {
-        auto& first = playlist[0];
-        remotePlayer->loadFile(first.filePath);
-        remotePlayer->setVolume(first.volume);
-        remotePlayer->setRate(first.playbackSpeed);
-        setPitchSemitones(first.pitchSemitones);
+        activeTrackIndex = -1;
+        unloadTrack();
     }
+    else
+    {
+        activeTrackIndex = jlimit(0, (int)playlist.size() - 1, xml.getIntAttribute("active", 0));
+        if (!RegistrationManager::getInstance().isTrackAllowed(activeTrackIndex)) activeTrackIndex = 0;
+        loadTrack(playlist[(size_t)activeTrackIndex]);
+    }
+
+    if (onPlaylistReplaced)
+        onPlaylistReplaced();
 }

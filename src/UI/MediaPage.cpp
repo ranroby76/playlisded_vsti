@@ -39,8 +39,8 @@ MediaPage::MediaPage(AudioEngine& engine, IOSettingsManager& settings) : audioEn
     playPauseBtn.setColour(juce::TextButton::textColourOffId, juce::Colours::white);
     playPauseBtn.onClick = [this] { 
         auto& player = audioEngine.getMediaPlayer();
-        if (player.isPlaying()) player.pause();
-        else player.play();
+        if (player.isPlaying()) audioEngine.pause();
+        else audioEngine.play();
     };
 
     addAndMakeVisible(stopBtn);
@@ -130,7 +130,14 @@ void MediaPage::timerCallback()
     currentTimeLabel.setText(formatTime(currentMs / 1000.0), juce::dontSendNotification);
 
     int remaining = playlistComponent->getWaitSecondsRemaining();
-    if (remaining > 0)
+    const juce::String problem = audioEngine.getProblemDescription();
+
+    if (problem.isNotEmpty())
+    {
+        countdownLabel.setText(problem, juce::dontSendNotification);
+        countdownLabel.setVisible(true);
+    }
+    else if (remaining > 0)
     {
         countdownLabel.setText("Next track in: " + juce::String(remaining), juce::dontSendNotification);
         countdownLabel.setVisible(true);

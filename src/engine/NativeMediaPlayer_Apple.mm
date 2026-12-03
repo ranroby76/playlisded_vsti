@@ -4,544 +4,425 @@
     NativeMediaPlayer_Apple.mm
     Playlisted2 Engine
 
-    Implementation using AVFoundation (Shared for macOS).
-    - Audio: Handled by AVAssetReader for video files, JUCE for audio-only
-    - Video: Handled by AVPlayerItemVideoOutput (polled for frames)
+    This file must be compiled with ARC (see CMakeLists.txt).
 
   ==============================================================================
 */
 
 #include "NativeMediaPlayer_Apple.h"
-#include <cstdint>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreVideo/CoreVideo.h>
+#import <QuartzCore/QuartzCore.h>
+#include <vector>
+
+#if ! __has_feature (objc_arc)
+ #error "NativeMediaPlayer_Apple.mm must be compiled with -fobjc-arc"
+#endif
+
+static NSURL* makeFileURL(const juce::String& path)
+{
+    return [NSURL fileURLWithPath: [NSString stringWithUTF8String: path.toRawUTF8()]];
+}
 
 // ==============================================================================
-// AVFoundation Audio Reader (for video files)
+// Audio track of a video container, decoded by AVAssetReader
 // ==============================================================================
-class AVAudioExtractor
+class AVAssetAudioStream : public MediaAudioStream
 {
 public:
-    AVAudioExtractor() {}
-    ~AVAudioExtractor() { cleanUp(); }
-    
-    bool loadFile(const juce::String& path)
+    static std::unique_ptr<MediaAudioStream> create(const juce::String& path, double outputSampleRate)
     {
-        cleanUp();
-        
-        // FIX: Proper UTF-8 to NSString conversion for Hebrew/Unicode filenames
-        NSString* nsPath = [[NSString alloc] initWithBytes:path.toRawUTF8() 
-                                                    length:strlen(path.toRawUTF8()) 
-                                                  encoding:NSUTF8StringEncoding];
-        NSURL* url = [NSURL fileURLWithPath:nsPath];
-        
-        asset = [AVURLAsset assetWithURL:url];
-        if (!asset) return false;
-        
-        // Find audio track
-        NSArray* audioTracks = [asset tracksWithMediaType:AVMediaTypeAudio];
-        if (audioTracks.count == 0) return false;
-        
-        AVAssetTrack* audioTrack = [audioTracks firstObject];
-        
-        NSError* error = nil;
-        assetReader = [[AVAssetReader alloc] initWithAsset:asset error:&error];
-        if (error || !assetReader) return false;
-        
-        // Audio output settings (PCM Float 32, Stereo, Native Sample Rate)
-        NSDictionary* outputSettings = @{
-            AVFormatIDKey: @(kAudioFormatLinearPCM),
-            AVLinearPCMBitDepthKey: @(32),
-            AVLinearPCMIsFloatKey: @(YES),
-            AVLinearPCMIsBigEndianKey: @(NO),
-            AVLinearPCMIsNonInterleaved: @(NO),
-            AVNumberOfChannelsKey: @(2)
-        };
-        
-        readerOutput = [[AVAssetReaderTrackOutput alloc] initWithTrack:audioTrack outputSettings:outputSettings];
-        [assetReader addOutput:readerOutput];
-        
-        // Get audio format info
-        NSArray* formatDescriptions = audioTrack.formatDescriptions;
-        if (formatDescriptions.count > 0)
+        std::unique_ptr<AVAssetAudioStream> s(new AVAssetAudioStream());
+
+        if (s->open(path, outputSampleRate))
+            return s;
+
+        // A video without sound still needs a clock
+        if (s->hasVideoTrack && s->lengthSeconds > 0.0)
+            return std::make_unique<SilentStream>(outputSampleRate, s->lengthSeconds);
+
+        return nullptr;
+    }
+
+    ~AVAssetAudioStream() override { closeReader(); }
+
+    double getSampleRate() const override    { return sampleRate; }
+    double getLengthSeconds() const override { return lengthSeconds; }
+
+    bool seek(double seconds) override
+    {
+        @autoreleasepool { return startReader(seconds); }
+    }
+
+    int read(float* left, float* right, int numFrames) override
+    {
+        int done = 0;
+
+        while (done < numFrames)
         {
-            CMAudioFormatDescriptionRef desc = (__bridge CMAudioFormatDescriptionRef)formatDescriptions[0];
-            const AudioStreamBasicDescription* asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc);
-            if (asbd)
+            if (chunkPos >= chunkFrames && !loadNextChunk())
+                break;
+
+            const int n = juce::jmin(numFrames - done, chunkFrames - chunkPos);
+            const float* src = chunk.data() + (size_t)chunkPos * 2;
+
+            for (int i = 0; i < n; ++i)
             {
-                sampleRate = asbd->mSampleRate;
-                numChannels = asbd->mChannelsPerFrame;
+                left[done + i]  = src[i * 2];
+                right[done + i] = src[i * 2 + 1];
             }
+
+            chunkPos += n;
+            done += n;
         }
-        
-        // Calculate duration
-        CMTime duration = asset.duration;
-        durationSeconds = CMTimeGetSeconds(duration);
-        totalSamples = (int64_t)(durationSeconds * sampleRate);
-        
-        [assetReader startReading];
+
+        return done;
+    }
+
+private:
+    AVAssetAudioStream() = default;
+
+    bool open(const juce::String& path, double outputSampleRate)
+    {
+        @autoreleasepool
+        {
+            sampleRate = outputSampleRate;
+            asset = [AVURLAsset URLAssetWithURL: makeFileURL(path)
+                                        options: @{ AVURLAssetPreferPreciseDurationAndTimingKey: @YES }];
+            if (asset == nil) return false;
+
+            hasVideoTrack = [asset tracksWithMediaType: AVMediaTypeVideo].count > 0;
+            const double seconds = CMTimeGetSeconds(asset.duration);
+            lengthSeconds = std::isfinite(seconds) ? seconds : 0.0;
+
+            track = [[asset tracksWithMediaType: AVMediaTypeAudio] firstObject];
+
+            return track != nil && lengthSeconds > 0.0 && startReader(0.0);
+        }
+    }
+
+    // An AVAssetReader cannot move, so seeking means starting a new one at the new time
+    bool startReader(double seconds)
+    {
+        closeReader();
+
+        NSError* error = nil;
+        reader = [[AVAssetReader alloc] initWithAsset: asset error: &error];
+        if (reader == nil || error != nil) { closeReader(); return false; }
+
+        NSDictionary* settings = @{ AVFormatIDKey:               @(kAudioFormatLinearPCM),
+                                    AVLinearPCMBitDepthKey:      @32,
+                                    AVLinearPCMIsFloatKey:       @YES,
+                                    AVLinearPCMIsBigEndianKey:   @NO,
+                                    AVLinearPCMIsNonInterleaved: @NO,
+                                    AVNumberOfChannelsKey:       @2,
+                                    AVSampleRateKey:             @(sampleRate) };
+
+        output = [[AVAssetReaderTrackOutput alloc] initWithTrack: track outputSettings: settings];
+        output.alwaysCopiesSampleData = NO;
+
+        if (![reader canAddOutput: output]) { closeReader(); return false; }
+        [reader addOutput: output];
+
+        reader.timeRange = CMTimeRangeMake(CMTimeMakeWithSeconds(seconds, 90000), kCMTimePositiveInfinity);
+
+        if (![reader startReading]) { closeReader(); return false; }
         return true;
     }
-    
-    void fillBuffer(float* leftChannel, float* rightChannel, int numSamples, double playbackRate)
+
+    void closeReader()
     {
-        if (!assetReader || assetReader.status != AVAssetReaderStatusReading)
+        if (reader != nil && reader.status == AVAssetReaderStatusReading)
+            [reader cancelReading];
+
+        output = nil;
+        reader = nil;
+        chunkPos = chunkFrames = 0;
+    }
+
+    bool loadNextChunk()
+    {
+        chunkPos = chunkFrames = 0;
+
+        @autoreleasepool
         {
-            // Fill with silence if reader is done or failed
-            memset(leftChannel, 0, numSamples * sizeof(float));
-            memset(rightChannel, 0, numSamples * sizeof(float));
-            return;
-        }
-        
-        int samplesWritten = 0;
-        
-        while (samplesWritten < numSamples)
-        {
-            // Use cached sample if available
-            if (!currentSampleBuffer && cachedBufferPos >= cachedBufferSize)
+            while (reader != nil && reader.status == AVAssetReaderStatusReading)
             {
-                currentSampleBuffer = [readerOutput copyNextSampleBuffer];
-                cachedBufferPos = 0;
-                cachedBufferSize = 0;
-                
-                if (currentSampleBuffer)
+                CMSampleBufferRef sample = [output copyNextSampleBuffer];
+                if (sample == nullptr) return false; // end of stream, or failed
+
+                if (CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample))
                 {
-                    CMBlockBufferRef blockBuffer = CMSampleBufferGetDataBuffer(currentSampleBuffer);
-                    if (blockBuffer)
-                    {
-                        size_t lengthAtOffset, totalLength;
-                        char* dataPointer;
-                        CMBlockBufferGetDataPointer(blockBuffer, 0, &lengthAtOffset, &totalLength, &dataPointer);
-                        
-                        cachedBuffer = (float*)dataPointer;
-                        cachedBufferSize = (int)(totalLength / sizeof(float) / 2); // Stereo interleaved
-                    }
+                    // Copied, because the block is not guaranteed to be contiguous
+                    chunk.resize(CMBlockBufferGetDataLength(block) / sizeof(float));
+
+                    if (!chunk.empty()
+                        && CMBlockBufferCopyDataBytes(block, 0, chunk.size() * sizeof(float), chunk.data()) == kCMBlockBufferNoErr)
+                        chunkFrames = (int)(chunk.size() / 2);
                 }
-            }
-            
-            if (currentSampleBuffer && cachedBufferPos < cachedBufferSize)
-            {
-                int remaining = numSamples - samplesWritten;
-                int available = cachedBufferSize - cachedBufferPos;
-                int toCopy = juce::jmin(remaining, available);
-                
-                // Deinterleave stereo data
-                for (int i = 0; i < toCopy; ++i)
-                {
-                    leftChannel[samplesWritten + i] = cachedBuffer[(cachedBufferPos + i) * 2];
-                    rightChannel[samplesWritten + i] = cachedBuffer[(cachedBufferPos + i) * 2 + 1];
-                }
-                
-                cachedBufferPos += toCopy;
-                samplesWritten += toCopy;
-                currentReadPosition += toCopy;
-            }
-            else
-            {
-                // Release current buffer
-                if (currentSampleBuffer)
-                {
-                    CFRelease(currentSampleBuffer);
-                    currentSampleBuffer = nullptr;
-                }
-                
-                // No more data available
-                if (assetReader.status != AVAssetReaderStatusReading)
-                {
-                    // Fill remaining with silence
-                    int remaining = numSamples - samplesWritten;
-                    memset(leftChannel + samplesWritten, 0, remaining * sizeof(float));
-                    memset(rightChannel + samplesWritten, 0, remaining * sizeof(float));
-                    break;
-                }
+
+                CFRelease(sample);
+
+                if (chunkFrames > 0) return true;
             }
         }
+
+        return false;
     }
-    
-    void seek(double timeSeconds)
-    {
-        cleanUp();
-        
-        // Would need to recreate the asset reader at the new position
-        // For now, seeking is limited - this is a known AVAssetReader limitation
-        currentReadPosition = 0;
-    }
-    
-    double getSampleRate() const { return sampleRate; }
-    double getDuration() const { return durationSeconds; }
-    int64_t getTotalSamples() const { return totalSamples; }
-    int64_t getCurrentPosition() const { return currentReadPosition; }
-    bool hasFinished() const { return assetReader && assetReader.status == AVAssetReaderStatusCompleted; }
-    
-    void cleanUp()
-    {
-        if (currentSampleBuffer)
-        {
-            CFRelease(currentSampleBuffer);
-            currentSampleBuffer = nullptr;
-        }
-        assetReader = nil;
-        readerOutput = nil;
-        asset = nil;
-        cachedBuffer = nullptr;
-        cachedBufferPos = 0;
-        cachedBufferSize = 0;
-        currentReadPosition = 0;
-    }
-    
-private:
-    AVAsset* asset = nil;
-    AVAssetReader* assetReader = nil;
-    AVAssetReaderTrackOutput* readerOutput = nil;
-    CMSampleBufferRef currentSampleBuffer = nullptr;
-    
-    float* cachedBuffer = nullptr;
-    int cachedBufferPos = 0;
-    int cachedBufferSize = 0;
-    
-    double sampleRate = 44100.0;
-    int numChannels = 2;
-    double durationSeconds = 0.0;
-    int64_t totalSamples = 0;
-    int64_t currentReadPosition = 0;
+
+    AVURLAsset* asset = nil;
+    AVAssetTrack* track = nil;
+    AVAssetReader* reader = nil;
+    AVAssetReaderTrackOutput* output = nil;
+
+    std::vector<float> chunk; // interleaved stereo
+    int chunkPos = 0, chunkFrames = 0;
+    double sampleRate = 44100.0, lengthSeconds = 0.0;
+    bool hasVideoTrack = false;
 };
 
 // ==============================================================================
-// Video Frame Extractor
+// Video: a muted AVPlayer kept in step with the audio clock (message thread only)
 // ==============================================================================
 class VideoFrameExtractor
 {
 public:
-    VideoFrameExtractor() {}
-    ~VideoFrameExtractor() { cleanUp(); }
-
-    void loadVideo(const juce::String& path)
+    explicit VideoFrameExtractor(const juce::String& path)
     {
-        cleanUp();
-        
-        // FIX: Proper UTF-8 to NSString conversion for Hebrew/Unicode filenames
-        NSString* nsPath = [[NSString alloc] initWithBytes:path.toRawUTF8() 
-                                                    length:strlen(path.toRawUTF8()) 
-                                                  encoding:NSUTF8StringEncoding];
-        NSURL* url = [NSURL fileURLWithPath:nsPath];
-        
-        asset = [AVURLAsset assetWithURL:url];
-        if (!asset) return;
-        NSDictionary* settings = @{ (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_32BGRA) };
-        output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:settings];
-        
-        playerItem = [AVPlayerItem playerItemWithAsset:asset];
-        [playerItem addOutput:output];
-        player = [AVPlayer playerWithPlayerItem:playerItem];
-        player.muted = YES; 
+        output = [[AVPlayerItemVideoOutput alloc] initWithPixelBufferAttributes:
+                     @{ (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA) }];
+
+        AVURLAsset* asset = [AVURLAsset URLAssetWithURL: makeFileURL(path) options: nil];
+        item = [AVPlayerItem playerItemWithAsset: asset];
+
+        // Phones store how to turn the picture next to the pixels. A video output hands
+        // out the pixels as stored, unless a composition turns them first.
+        AVAssetTrack* track = [[asset tracksWithMediaType: AVMediaTypeVideo] firstObject];
+
+        if (track != nil && ! CGAffineTransformIsIdentity(track.preferredTransform))
+            item.videoComposition = [AVVideoComposition videoCompositionWithPropertiesOfAsset: asset];
+
+        [item addOutput: output];
+
+        player = [AVPlayer playerWithPlayerItem: item];
+        player.muted = YES;
         player.actionAtItemEnd = AVPlayerActionAtItemEndPause;
+        player.automaticallyWaitsToMinimizeStalling = NO;
     }
 
-    juce::Image getFrameAtTime(double seconds)
+    ~VideoFrameExtractor()
     {
-        if (!output) return juce::Image();
-        CMTime time = CMTimeMakeWithSeconds(seconds, 600);
+        [player pause];
+        [item removeOutput: output];
+        [player replaceCurrentItemWithPlayerItem: nil];
+    }
 
-        if ([output hasNewPixelBufferForItemTime:time])
+    juce::Image getFrame(double audioSeconds, bool isPlaying, float rate)
+    {
+        if (item.status == AVPlayerItemStatusReadyToPlay)
+            followAudio(audioSeconds, isPlaying, rate);
+
+        const CMTime now = isPlaying ? [output itemTimeForHostTime: CACurrentMediaTime()]
+                                     : [player currentTime];
+
+        if (CMTIME_IS_VALID(now) && [output hasNewPixelBufferForItemTime: now])
         {
-            CMTime actualTime;
-            CVPixelBufferRef buffer = [output copyPixelBufferForItemTime:time itemTimeForDisplay:&actualTime];
-            
-            if (buffer)
+            if (CVPixelBufferRef buffer = [output copyPixelBufferForItemTime: now itemTimeForDisplay: nullptr])
             {
-                juce::Image img = convertPixelBufferToImage(buffer);
-                CVPixelBufferRelease(buffer); 
-                return img;
+                lastFrame = toImage(buffer);
+                CVPixelBufferRelease(buffer);
             }
         }
-        return juce::Image();
-    }
 
-    void cleanUp() {
-        player = nil;
-        playerItem = nil;
-        output = nil;
-        asset = nil;
+        return lastFrame;
     }
 
 private:
-    AVPlayer* player = nil;
-    AVPlayerItem* playerItem = nil;
-    AVPlayerItemVideoOutput* output = nil;
-    AVAsset* asset = nil;
+    void followAudio(double audioSeconds, bool isPlaying, float rate)
+    {
+        const double drift = audioSeconds - CMTimeGetSeconds([player currentTime]);
+        const double nowSeconds = CACurrentMediaTime();
 
-    juce::Image convertPixelBufferToImage(CVPixelBufferRef buffer)
+        if (!isPlaying)
+        {
+            if (player.rate != 0.0f) [player pause];
+
+            if (std::abs(drift) > 0.05 && nowSeconds - lastSeekTime > 0.25)
+                seekTo(audioSeconds, nowSeconds);
+
+            return;
+        }
+
+        if (std::abs(drift) > 0.4 && nowSeconds - lastSeekTime > 1.0)
+            seekTo(audioSeconds, nowSeconds);
+
+        // Small drift is absorbed by running the video slightly faster or slower
+        const float correction = std::abs(drift) > 0.03 ? juce::jlimit(-0.08f, 0.08f, (float)drift * 0.5f) : 0.0f;
+        const float wanted = rate * (1.0f + correction);
+
+        if (std::abs(player.rate - wanted) > 0.005f)
+            player.rate = wanted;
+    }
+
+    void seekTo(double seconds, double nowSeconds)
+    {
+        lastSeekTime = nowSeconds;
+        [player seekToTime: CMTimeMakeWithSeconds(seconds, 90000)
+           toleranceBefore: kCMTimeZero
+            toleranceAfter: kCMTimeZero];
+    }
+
+    static juce::Image toImage(CVPixelBufferRef buffer)
     {
         CVPixelBufferLockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
-        int width = (int)CVPixelBufferGetWidth(buffer);
-        int height = (int)CVPixelBufferGetHeight(buffer);
-        
-        juce::uint8* srcData = (juce::uint8*)CVPixelBufferGetBaseAddress(buffer);
-        size_t bytesPerRow = CVPixelBufferGetBytesPerRow(buffer);
-        
-        juce::Image image(juce::Image::ARGB, width, height, true);
-        juce::Image::BitmapData destData(image, juce::Image::BitmapData::writeOnly);
 
-        for (int y = 0; y < height; ++y)
+        const int width  = (int)CVPixelBufferGetWidth(buffer);
+        const int height = (int)CVPixelBufferGetHeight(buffer);
+        const auto* src  = static_cast<const juce::uint8*>(CVPixelBufferGetBaseAddress(buffer));
+        const size_t srcStride = CVPixelBufferGetBytesPerRow(buffer);
+
+        juce::Image image(juce::Image::ARGB, width, height, false, juce::SoftwareImageType());
+
         {
-            const juce::uint8* srcRow = srcData + (y * bytesPerRow);
-            juce::uint8* destRow = destData.getLinePointer(y);
-            memcpy(destRow, srcRow, width * 4);
+            juce::Image::BitmapData dest(image, juce::Image::BitmapData::writeOnly);
+
+            for (int y = 0; y < height; ++y)
+                memcpy(dest.getLinePointer(y), src + (size_t)y * srcStride, (size_t)width * 4);
         }
 
         CVPixelBufferUnlockBaseAddress(buffer, kCVPixelBufferLock_ReadOnly);
         return image;
     }
+
+    AVPlayer* player = nil;
+    AVPlayerItem* item = nil;
+    AVPlayerItemVideoOutput* output = nil;
+    juce::Image lastFrame;
+    double lastSeekTime = 0.0;
 };
 
 // ==============================================================================
-// NativeMediaPlayer_Apple Implementation
+// NativeMediaPlayer_Apple
 // ==============================================================================
 
 NativeMediaPlayer_Apple::NativeMediaPlayer_Apple()
 {
-    formatManager.registerBasicFormats(); 
-    videoExtractor = std::make_unique<VideoFrameExtractor>();
-    avAudioExtractor = std::make_unique<AVAudioExtractor>();
+    formatManager.registerBasicFormats();
 }
 
-NativeMediaPlayer_Apple::~NativeMediaPlayer_Apple()
-{
-    transportSource.setSource(nullptr);
-}
+NativeMediaPlayer_Apple::~NativeMediaPlayer_Apple() = default;
 
 bool NativeMediaPlayer_Apple::prepareToPlay(int samplesPerBlock, double sampleRate)
 {
     currentSampleRate = sampleRate;
-    resampleSource.prepareToPlay(samplesPerBlock, sampleRate);
+    audio.prepare(samplesPerBlock, sampleRate);
     return true;
 }
 
 void NativeMediaPlayer_Apple::releaseResources()
 {
-    transportSource.releaseResources();
-    resampleSource.releaseResources();
+    unload();
+}
+
+void NativeMediaPlayer_Apple::unload()
+{
+    audio.setStream(nullptr);
+
+    const juce::ScopedLock sl(videoRequestLock);
+    requestedVideoPath.clear();
+    videoRequestChanged = true;
 }
 
 bool NativeMediaPlayer_Apple::loadFile(const juce::String& path)
 {
-    transportSource.stop();
-    transportSource.setSource(nullptr);
-    readerSource.reset();
-    videoExtractor->cleanUp();
-    avAudioExtractor->cleanUp();
-    isVideoLoaded = false;
-    isUsingAVAudio = false;
-    currentVideoImage = juce::Image();
+    unload();
 
-    juce::File file(path);
-    
-    // Check if this is a video file
-    bool isVideoFile = path.endsWithIgnoreCase(".mp4") || 
-                       path.endsWithIgnoreCase(".mov") || 
-                       path.endsWithIgnoreCase(".m4v") || 
-                       path.endsWithIgnoreCase(".avi");
-    
-    if (isVideoFile)
+    const juce::File file(path);
+    if (!file.existsAsFile()) return false;
+
+    const bool isVideoContainer = file.hasFileExtension("mp4;m4v;mov");
+
+    @autoreleasepool
     {
-        // Use AVFoundation for video files (both audio and video)
-        if (avAudioExtractor->loadFile(path))
+        std::unique_ptr<MediaAudioStream> stream;
+
+        if (!isVideoContainer)
         {
-            isUsingAVAudio = true;
-            originalSampleRate = avAudioExtractor->getSampleRate();
-            currentDurationSeconds = avAudioExtractor->getDuration();
-            
-            // Load video track
-            videoExtractor->loadVideo(path);
-            isVideoLoaded = true;
-            
-            return true;
+            std::unique_ptr<juce::AudioFormatReader> reader(formatManager.createReaderFor(file));
+
+            if (reader != nullptr && reader->sampleRate > 0 && reader->lengthInSamples > 0)
+                stream = std::make_unique<FormatReaderStream>(std::move(reader));
         }
-        return false;
+
+        // Also the fallback for audio files that JUCE can't open
+        if (stream == nullptr)
+            stream = AVAssetAudioStream::create(path, currentSampleRate);
+
+        if (stream == nullptr) return false;
+
+        audio.setStream(std::move(stream));
     }
-    else
+
+    if (isVideoContainer)
     {
-        // Use JUCE for audio-only files
-        auto* reader = formatManager.createReaderFor(file);
-        
-        if (reader != nullptr)
-        {
-            originalSampleRate = reader->sampleRate;
-            currentDurationSeconds = reader->lengthInSamples / reader->sampleRate;
-            readerSource.reset(new juce::AudioFormatReaderSource(reader, true));
-            transportSource.setSource(readerSource.get(), 32768, nullptr, reader->sampleRate);
-            
-            double ratio = (originalSampleRate / currentSampleRate) / (double)currentRate;
-            resampleSource.setResamplingRatio(ratio);
-            
-            return true;
-        }
-        return false;
+        const juce::ScopedLock sl(videoRequestLock);
+        requestedVideoPath = path;
+        videoRequestChanged = true;
     }
-}
 
-void NativeMediaPlayer_Apple::play() 
-{ 
-    if (isUsingAVAudio)
-        isPlayingAV = true;
-    else
-        transportSource.start();
-}
-
-void NativeMediaPlayer_Apple::pause() 
-{ 
-    if (isUsingAVAudio)
-        isPlayingAV = false;
-    else
-        transportSource.stop(); 
-}
-
-void NativeMediaPlayer_Apple::stop()  
-{ 
-    if (isUsingAVAudio)
-    {
-        isPlayingAV = false;
-        avAudioExtractor->seek(0.0);
-    }
-    else
-    {
-        transportSource.stop(); 
-        transportSource.setPosition(0);
-    }
-    
-    if (currentVideoImage.isValid())
-        currentVideoImage.clear(currentVideoImage.getBounds(), juce::Colours::black);
-}
-
-void NativeMediaPlayer_Apple::setVolume(float newVolume) 
-{ 
-    currentVolume = newVolume;
-    if (!isUsingAVAudio)
-        transportSource.setGain(newVolume);
-}
-
-float NativeMediaPlayer_Apple::getVolume() const 
-{ 
-    return isUsingAVAudio ? currentVolume : transportSource.getGain(); 
-}
-
-void NativeMediaPlayer_Apple::setRate(float newRate)
-{
-    currentRate = newRate;
-    if (!isUsingAVAudio && currentSampleRate > 0 && originalSampleRate > 0)
-    {
-        double ratio = (originalSampleRate / currentSampleRate) / (double)newRate;
-        resampleSource.setResamplingRatio(ratio);
-    }
-}
-
-float NativeMediaPlayer_Apple::getRate() const 
-{ 
-    return currentRate;
-}
-
-bool NativeMediaPlayer_Apple::hasFinished() const 
-{ 
-    if (isUsingAVAudio)
-        return avAudioExtractor->hasFinished();
-    else
-        return transportSource.hasStreamFinished(); 
-}
-
-bool NativeMediaPlayer_Apple::isPlaying() const 
-{ 
-    if (isUsingAVAudio)
-        return isPlayingAV;
-    else
-        return transportSource.isPlaying();
+    return true;
 }
 
 float NativeMediaPlayer_Apple::getPosition() const
 {
-    if (isUsingAVAudio)
-    {
-        if (currentDurationSeconds > 0)
-        {
-            double currentPos = avAudioExtractor->getCurrentPosition() / avAudioExtractor->getSampleRate();
-            return (float)(currentPos / currentDurationSeconds);
-        }
-        return 0.0f;
-    }
-    else
-    {
-        if (transportSource.getLengthInSeconds() > 0)
-            return (float)(transportSource.getCurrentPosition() / transportSource.getLengthInSeconds());
-        return 0.0f;
-    }
+    const double length = audio.getLengthSeconds();
+    return length > 0.0 ? (float)juce::jlimit(0.0, 1.0, audio.getPositionSeconds() / length) : 0.0f;
 }
 
 void NativeMediaPlayer_Apple::setPosition(float pos)
 {
-    if (isUsingAVAudio)
-    {
-        double timeSeconds = pos * currentDurationSeconds;
-        avAudioExtractor->seek(timeSeconds);
-    }
-    else
-    {
-        if (transportSource.getLengthInSeconds() > 0)
-            transportSource.setPosition(pos * transportSource.getLengthInSeconds());
-    }
-}
-
-int64_t NativeMediaPlayer_Apple::getLengthMs() const
-{
-    if (isUsingAVAudio)
-        return (int64_t)(currentDurationSeconds * 1000.0);
-    else
-        return (int64_t)(transportSource.getLengthInSeconds() * 1000.0);
-}
-
-void NativeMediaPlayer_Apple::getNextAudioBlock(const juce::AudioSourceChannelInfo& info)
-{
-    if (isUsingAVAudio)
-    {
-        if (!isPlayingAV)
-        {
-            info.clearActiveBufferRegion();
-            return;
-        }
-        
-        // Fill from AVAudioExtractor
-        auto* leftChannel = info.buffer->getWritePointer(0, info.startSample);
-        auto* rightChannel = info.buffer->getNumChannels() > 1 ? 
-                            info.buffer->getWritePointer(1, info.startSample) : nullptr;
-        
-        avAudioExtractor->fillBuffer(leftChannel, 
-                                     rightChannel ? rightChannel : leftChannel, 
-                                     info.numSamples, 
-                                     currentRate);
-        
-        // Apply volume
-        if (currentVolume != 1.0f)
-        {
-            info.buffer->applyGain(info.startSample, info.numSamples, currentVolume);
-        }
-    }
-    else
-    {
-        resampleSource.getNextAudioBlock(info);
-    }
+    audio.seek((double)pos * audio.getLengthSeconds());
 }
 
 juce::Image NativeMediaPlayer_Apple::getCurrentVideoFrame()
 {
-    if (!isVideoLoaded) return juce::Image();
+    @autoreleasepool
+    {
+        juce::String newPath;
+        bool changed = false;
 
-    double currentSeconds;
-    if (isUsingAVAudio)
-        currentSeconds = avAudioExtractor->getCurrentPosition() / avAudioExtractor->getSampleRate();
-    else
-        currentSeconds = transportSource.getCurrentPosition();
-    
-    juce::Image frame = videoExtractor->getFrameAtTime(currentSeconds);
-    if (frame.isValid())
-        currentVideoImage = frame;
-        
-    return currentVideoImage;
+        {
+            const juce::ScopedLock sl(videoRequestLock);
+            std::swap(changed, videoRequestChanged);
+            newPath = requestedVideoPath;
+        }
+
+        if (changed)
+        {
+            video.reset();
+
+            if (newPath.isNotEmpty())
+                video = std::make_unique<VideoFrameExtractor>(newPath);
+        }
+
+        if (video == nullptr) return {};
+
+        const double heard = juce::jmax(0.0, audio.getPositionSeconds()
+                                                 - outputLatencySeconds.load() * (double)audio.getRate());
+
+        return video->getFrame(heard, audio.isPlaying(), audio.getRate());
+    }
+}
+
+// ==============================================================================
+// macOS must not put the engine to sleep (App Nap) while its window is hidden
+// ==============================================================================
+void keepProcessResponsive()
+{
+   #if TARGET_OS_OSX
+    static id<NSObject> activity = [[NSProcessInfo processInfo]
+        beginActivityWithOptions: NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical
+                          reason: @"Real-time media playback"];
+    (void) activity;
+   #endif
 }

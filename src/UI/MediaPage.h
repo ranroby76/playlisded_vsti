@@ -15,6 +15,8 @@ public:
     void paint(juce::Graphics& g) override;
     void resized() override;
 
+    PlaylistComponent& getPlaylistComponent() { return *playlistComponent; }
+
 private:
     void timerCallback() override;
     juce::String formatTime(double seconds) const;

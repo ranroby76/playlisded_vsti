@@ -45,6 +45,8 @@ public:
 
         addAndMakeVisible(userIdValue);
         userIdValue.setText(RegistrationManager::getInstance().getMachineIDString(), juce::dontSendNotification);
+        userIdValue.setTooltip("Click to copy");
+        userIdValue.setMouseCursor(juce::MouseCursor::PointingHandCursor);
         userIdValue.setFont(juce::Font(18.0f, juce::Font::bold));
         userIdValue.setColour(juce::Label::textColourId, juce::Colours::black);
         userIdValue.setJustificationType(juce::Justification::centred);
@@ -155,7 +157,13 @@ public:
 private:
     juce::Label titleLabel;
     juce::Label userIdLabel;
-    juce::Label userIdValue;
+    // A click copies the ID, so that nobody has to retype it
+    struct IdLabel : public juce::Label
+    {
+        void mouseUp(const juce::MouseEvent&) override { juce::SystemClipboard::copyTextToClipboard(getText()); }
+    };
+
+    IdLabel userIdValue;
     InfoButton infoButton;
     juce::Label instructionLabel;
     juce::TextEditor serialEditor;
@@ -171,14 +179,8 @@ private:
         {
             titleLabel.setText("REGISTRATION COMPLETE", juce::dontSendNotification);
             
-            instructionLabel.setText("SERIAL NUMBER:", juce::dontSendNotification);
+            instructionLabel.setText("", juce::dontSendNotification);
             
-            // Try to load the serial from file to display it
-            juce::File licenseFile = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-                                     .getChildFile("OnStage").getChildFile("user_license.wav");
-            // Since we can't easily decode it back to string without the logic here, 
-            // we will just show "Active" or if you have the plain text serial stored somewhere.
-            // For now, we'll show a placeholder or "LICENSE ACTIVE".
             registeredSerialValue.setText("LICENSE ACTIVE", juce::dontSendNotification);
 
             bottomStatusLabel.setText("REGISTERED", juce::dontSendNotification);
@@ -211,7 +213,7 @@ private:
         else
         {
             juce::NativeMessageBox::showMessageBoxAsync(juce::AlertWindow::WarningIcon, 
-                "Registration Failed", "Invalid Serial Number.\nPlease check your ID and Serial.");
+                "Registration Failed", "That serial is not valid for this machine.");
         }
     }
 

@@ -12,7 +12,6 @@
 
 #include "MainComponent.h"
 #include "../AppLogger.h"
-#include "../RegistrationManager.h"
 
 using namespace juce;
 
@@ -24,7 +23,6 @@ MainComponent::MainComponent(AudioEngine& engine, IOSettingsManager& settings)
     LOG_INFO("=== MainComponent UI Constructed (Linked to Processor) ===");
     
     // 1. License Check
-    RegistrationManager::getInstance().checkRegistration();
 
     // 2. Load Settings 
     ioSettingsManager.loadSettings();
@@ -60,4 +58,35 @@ void MainComponent::resized()
 
     if (mediaPage)
         mediaPage->setBounds(area);
+}
+
+bool MainComponent::isInterestedInFileDrag(const StringArray& files)
+{
+    // Accept anything: unsupported files are then named in a message instead of silently refused
+    return !files.isEmpty();
+}
+
+void MainComponent::fileDragEnter(const StringArray&, int, int)
+{
+    if (mediaPage) mediaPage->getPlaylistComponent().setDropHighlight(true);
+}
+
+void MainComponent::fileDragExit(const StringArray&)
+{
+    if (mediaPage) mediaPage->getPlaylistComponent().setDropHighlight(false);
+}
+
+void MainComponent::filesDropped(const StringArray& files, int, int)
+{
+    if (!mediaPage) return;
+
+    auto& playlistComponent = mediaPage->getPlaylistComponent();
+    playlistComponent.setDropHighlight(false);
+
+    Array<File> dropped;
+    for (auto& path : files)
+        if (File::isAbsolutePath(path))
+            dropped.add(File(path));
+
+    playlistComponent.addFiles(dropped);
 }

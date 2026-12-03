@@ -2,7 +2,7 @@
 ; Playlisted2 Inno Setup Script (64-Bit Fixed)
 ; ==============================================================================
 #define MyAppName "Playlisted2"
-#define MyAppVersion "2.0.0"
+#define MyAppVersion "2.0.1"
 #define MyAppPublisher "Fanan"
 #define MyAppURL "https://www.fanan.com"
 

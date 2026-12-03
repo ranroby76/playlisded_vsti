@@ -8,6 +8,7 @@
 */
 
 #include "PlaylistComponent.h"
+#include "MediaFormats.h"
 #include "../RegistrationManager.h"
 
 using namespace juce;
@@ -34,25 +35,7 @@ PlaylistComponent::PlaylistComponent(AudioEngine& engine, IOSettingsManager& set
     addAndMakeVisible(addTrackButton);
     addTrackButton.setButtonText("Add Media Files");
     addTrackButton.setColour(TextButton::buttonColourId, Colour(0xFF404040));
-    addTrackButton.onClick = [this] {
-        File startDir = File::getSpecialLocation(File::userMusicDirectory);
-        String savedPath = ioSettings.getMediaFolder();
-        if (savedPath.isNotEmpty()) {
-            File f(savedPath);
-            if (f.isDirectory()) startDir = f;
-        }
-
-        auto fc = std::make_shared<FileChooser>("Select Media Files",
-            startDir,
-            "*.mp3;*.wav;*.aiff;*.flac;*.ogg;*.m4a;*.mp4;*.avi;*.mov;*.mkv;*.webm;*.mpg;*.mpeg", true);
-
-        fc->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectMultipleItems,
-            [this, fc](const FileChooser& chooser) {
-                auto results = chooser.getResults();
-                for (auto& file : results)
-                    addTrack(file);
-            });
-    };
+    addTrackButton.onClick = [this] { browseForMedia(); };
 
     // 2. Clear
     addAndMakeVisible(clearButton);
@@ -84,6 +67,8 @@ PlaylistComponent::PlaylistComponent(AudioEngine& engine, IOSettingsManager& set
 
     rebuildList();
     
+    audioEngine.onPlaylistReplaced = [this] { syncWithEngine(); };
+
     // [FIX] SMART RESTORE: Check if we have a persisted track index from the engine
     int savedIndex = audioEngine.getActiveTrackIndex();
     if (!playlist.empty())
@@ -109,7 +94,18 @@ PlaylistComponent::PlaylistComponent(AudioEngine& engine, IOSettingsManager& set
 PlaylistComponent::~PlaylistComponent()
 {
     stopTimer();
+    audioEngine.onPlaylistReplaced = nullptr;
     banners.clear();
+}
+
+// The host restored a state while the editor was open: every banner refers to a deleted item
+void PlaylistComponent::syncWithEngine()
+{
+    waitingForTransition = false;
+    finishDebounceCounter = 0;
+    currentTrackIndex = audioEngine.getActiveTrackIndex();
+    rebuildList();
+    scrollToBanner(currentTrackIndex);
 }
 
 void PlaylistComponent::paint(Graphics& g)
@@ -145,51 +141,134 @@ void PlaylistComponent::resized()
     rebuildList();
 }
 
+void PlaylistComponent::launchChooser(std::unique_ptr<FileChooser> newChooser, int flags,
+                                      std::function<void(const FileChooser&)> onDone)
+{
+    chooser = std::move(newChooser);
+
+    chooser->launchAsync(flags,
+        [safeThis = SafePointer<PlaylistComponent>(this), onDone = std::move(onDone)](const FileChooser& fc)
+        {
+            if (safeThis != nullptr)
+                onDone(fc);
+        });
+}
+
+void PlaylistComponent::browseForMedia()
+{
+    File startDir = File::getSpecialLocation(File::userMusicDirectory);
+    const String savedPath = ioSettings.getMediaFolder();
+
+    if (File::isAbsolutePath(savedPath) && File(savedPath).isDirectory())
+        startDir = File(savedPath);
+
+    // canSelectFiles is mandatory. Windows ignores it, but macOS passes it straight to
+    // NSOpenPanel.canChooseFiles: without it every file is greyed out and nothing can be imported.
+    launchChooser(std::make_unique<FileChooser>("Select Media Files", startDir, MediaFormats::getWildcard(), true),
+        FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::canSelectMultipleItems,
+        [this](const FileChooser& fc) { addFiles(fc.getResults()); });
+}
+
 void PlaylistComponent::setDefaultFolder()
 {
-    auto fc = std::make_shared<FileChooser>("Choose Default Media Folder",
-        File::getSpecialLocation(File::userMusicDirectory));
-
-    fc->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectDirectories,
-        [this, fc](const FileChooser& chooser) {
-            auto result = chooser.getResult();
+    launchChooser(std::make_unique<FileChooser>("Choose Default Media Folder",
+                                                File::getSpecialLocation(File::userMusicDirectory)),
+        FileBrowserComponent::openMode | FileBrowserComponent::canSelectDirectories,
+        [this](const FileChooser& fc) {
+            auto result = fc.getResult();
             if (result.isDirectory()) {
                 ioSettings.saveMediaFolder(result.getFullPathName());
-                NativeMessageBox::showMessageBoxAsync(AlertWindow::InfoIcon, "Success", 
+                NativeMessageBox::showMessageBoxAsync(AlertWindow::InfoIcon, "Success",
                     "Default media folder set to:\n" + result.getFileName());
             }
         });
 }
 
-void PlaylistComponent::addTrack(const File& file)
+void PlaylistComponent::addFiles(const Array<File>& filesOrFolders)
 {
-    if (!RegistrationManager::getInstance().isProMode() && playlist.size() >= 3)
+    Array<File> files;
+    StringArray unsupported;
+
+    for (auto& f : filesOrFolders)
     {
-        NativeMessageBox::showMessageBoxAsync(AlertWindow::InfoIcon, 
-            "Free Mode", 
-            "Free Mode is limited to 3 tracks maximum.\n\nPlease click 'REGISTER' to unlock Pro Mode and unlimited tracks.");
-        return;
+        if (f.isDirectory())
+        {
+            auto children = f.findChildFiles(File::findFiles, true, MediaFormats::getWildcard());
+            children.sort();
+            files.addArray(children);
+        }
+        else if (MediaFormats::isSupported(f)) files.add(f);
+        else                                   unsupported.add(f.getFileName());
     }
 
-    PlaylistItem item;
-    item.filePath = file.getFullPathName();
-    item.title = file.getFileNameWithoutExtension();
-    item.volume = 1.0f;
-    item.playbackSpeed = 1.0f;
-    item.pitchSemitones = 0;
-    item.transitionDelaySec = 0;
-    item.isCrossfade = false; 
-    
-    playlist.push_back(item);
-    
-    // Default Selection Logic: If first track, select it.
-    if (playlist.size() == 1)
+    if (files.isEmpty() && unsupported.isEmpty()) return;
+
+    const bool wasEmpty = playlist.empty();
+    int numOverLimit = 0;
+
+    for (auto& f : files)
     {
-        currentTrackIndex = 0;
-        selectTrack(0);
+        if (!RegistrationManager::getInstance().isTrackAllowed((int)playlist.size())) { ++numOverLimit; continue; }
+
+        PlaylistItem item;
+        item.filePath = f.getFullPathName();
+        item.title = f.getFileNameWithoutExtension();
+        playlist.push_back(item);
     }
-    
+
+    // push_back may have moved the items the banners refer to
     rebuildList();
+
+    // Default Selection Logic: the first track ever added gets selected
+    if (wasEmpty && !playlist.empty())
+        selectTrack(0);
+
+    if (!unsupported.isEmpty())
+    {
+        const int shown = jmin(10, unsupported.size());
+        String names = unsupported.joinIntoString("\n", 0, shown);
+        if (unsupported.size() > shown) names << "\n... and " << (unsupported.size() - shown) << " more";
+
+        NativeMessageBox::showMessageBoxAsync(AlertWindow::WarningIcon, "Unsupported Files",
+            "These files are not a supported media type:\n\n" + names);
+    }
+
+    if (numOverLimit > 0)
+        showFreeModeMessage();
+}
+
+void PlaylistComponent::showFreeModeMessage()
+{
+    NativeMessageBox::showMessageBoxAsync(AlertWindow::InfoIcon, "Free Mode",
+        "Free Mode is limited to " + String(RegistrationManager::freeTrackLimit)
+            + " tracks maximum.\n\nPlease click 'REGISTER' to unlock Pro Mode and unlimited tracks.");
+}
+
+void PlaylistComponent::setDropHighlight(bool shouldHighlight)
+{
+    if (isDropHighlighted != shouldHighlight)
+    {
+        isDropHighlighted = shouldHighlight;
+        repaint();
+    }
+}
+
+void PlaylistComponent::paintOverChildren(Graphics& g)
+{
+    if (isDropHighlighted)
+    {
+        g.setColour(Colour(0xFFD4AF37).withAlpha(0.12f));
+        g.fillRect(viewport.getBounds());
+        g.setColour(Colour(0xFFD4AF37));
+        g.drawRect(viewport.getBounds(), 2);
+    }
+    else if (playlist.empty())
+    {
+        g.setColour(Colours::grey);
+        g.setFont(16.0f);
+        g.drawText("Drop audio or video files here, or click \"Add Media Files\"",
+                   viewport.getBounds(), Justification::centred, true);
+    }
 }
 
 void PlaylistComponent::clearPlaylist()
@@ -200,7 +279,7 @@ void PlaylistComponent::clearPlaylist()
     audioEngine.setActiveTrackIndex(-1);
     // [FIX] Clear engine state too
     waitingForTransition = false;
-    audioEngine.stopAllPlayback();
+    audioEngine.unloadTrack();
     rebuildList();
 }
 
@@ -215,7 +294,7 @@ void PlaylistComponent::removeTrack(int index)
             currentTrackIndex = -1;
             audioEngine.setActiveTrackIndex(-1);
             waitingForTransition = false;
-            audioEngine.stopAllPlayback();
+            audioEngine.unloadTrack();
         }
         else if (currentTrackIndex > index)
         {
@@ -229,6 +308,7 @@ void PlaylistComponent::removeTrack(int index)
 void PlaylistComponent::selectTrack(int index)
 {
     if (index < 0 || index >= (int)playlist.size()) return;
+    if (!RegistrationManager::getInstance().isTrackAllowed(index)) return;
     
     currentTrackIndex = index;
     audioEngine.setActiveTrackIndex(index);
@@ -237,10 +317,7 @@ void PlaylistComponent::selectTrack(int index)
     waitingForTransition = false;
     
     auto& item = playlist[index];
-    audioEngine.getMediaPlayer().loadFile(item.filePath);
-    audioEngine.getMediaPlayer().setVolume(item.volume);
-    audioEngine.getMediaPlayer().setRate(item.playbackSpeed);
-    audioEngine.setPitchSemitones(item.pitchSemitones);
+    audioEngine.loadTrack(item);
     
     updateBannerVisuals();
 }
@@ -248,7 +325,7 @@ void PlaylistComponent::selectTrack(int index)
 void PlaylistComponent::playTrack(int index)
 {
     selectTrack(index); 
-    audioEngine.getMediaPlayer().play();
+    audioEngine.play();
 }
 
 void PlaylistComponent::scrollToBanner(int index)
@@ -281,11 +358,12 @@ void PlaylistComponent::rebuildList()
             // The green triangle now STRICTLY selects/loads the track.
             // It will NEVER start playback, ensuring Play/Stop buttons have exclusive transport control.
             [this, i] { 
-                selectTrack((int)i);
+                if (RegistrationManager::getInstance().isTrackAllowed((int)i)) selectTrack((int)i);
+                else                                                          showFreeModeMessage();
             }, 
             [this, i](float vol) { 
                 if (currentTrackIndex == (int)i) 
-                    audioEngine.getMediaPlayer().setVolume(vol);
+                    audioEngine.setTrackVolume(vol);
             },
             [this, i](int semitones) {
                 if (currentTrackIndex == (int)i)
@@ -293,7 +371,7 @@ void PlaylistComponent::rebuildList()
             },
             [this, i](float speed) {
                 if (currentTrackIndex == (int)i) 
-                    audioEngine.getMediaPlayer().setRate(speed);
+                    audioEngine.setTrackRate(speed);
             }
         );
 
@@ -345,7 +423,7 @@ void PlaylistComponent::timerCallback()
             {
                 waitingForTransition = false;
                 int nextIndex = currentTrackIndex + 1;
-                if (nextIndex < (int)playlist.size())
+                if (nextIndex < (int)playlist.size() && RegistrationManager::getInstance().isTrackAllowed(nextIndex))
                 {
                     playTrack(nextIndex);
                     if (autoPlayEnabled) scrollToBanner(nextIndex);
@@ -365,7 +443,7 @@ void PlaylistComponent::timerCallback()
                 auto& currentItem = playlist[currentTrackIndex];
                 int nextIndex = currentTrackIndex + 1;
                 
-                if (nextIndex < (int)playlist.size())
+                if (nextIndex < (int)playlist.size() && RegistrationManager::getInstance().isTrackAllowed(nextIndex))
                 {
                     waitingForTransition = true;
                     player.pause(); 
@@ -385,12 +463,11 @@ void PlaylistComponent::timerCallback()
 
 void PlaylistComponent::savePlaylist()
 {
-    auto fc = std::make_shared<FileChooser>("Save Playlist",
-        File::getSpecialLocation(File::userDocumentsDirectory), "*.json");
-
-    fc->launchAsync(FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles,
-        [this, fc](const FileChooser& chooser) {
-            auto file = chooser.getResult();
+    launchChooser(std::make_unique<FileChooser>("Save Playlist",
+                                                File::getSpecialLocation(File::userDocumentsDirectory), "*.json"),
+        FileBrowserComponent::saveMode | FileBrowserComponent::canSelectFiles | FileBrowserComponent::warnAboutOverwriting,
+        [this](const FileChooser& fc) {
+            auto file = fc.getResult();
             if (file == File{}) return; 
 
             if (!file.hasFileExtension("json"))
@@ -428,12 +505,11 @@ void PlaylistComponent::savePlaylist()
 
 void PlaylistComponent::loadPlaylist()
 {
-    auto fc = std::make_shared<FileChooser>("Load Playlist",
-        File::getSpecialLocation(File::userDocumentsDirectory), "*.json");
-
-    fc->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
-        [this, fc](const FileChooser& chooser) {
-            auto file = chooser.getResult();
+    launchChooser(std::make_unique<FileChooser>("Load Playlist",
+                                                File::getSpecialLocation(File::userDocumentsDirectory), "*.json"),
+        FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles,
+        [this](const FileChooser& fc) {
+            auto file = fc.getResult();
             if (!file.existsAsFile()) return;
             
             var json = JSON::parse(file);
@@ -443,13 +519,12 @@ void PlaylistComponent::loadPlaylist()
                 {
                     clearPlaylist();
                     
-                    bool isPro = RegistrationManager::getInstance().isProMode();
-                    int max = isPro ? 99999 : 3;
                     int count = 0;
+                    int numMissing = 0;
                     
                     for (auto& t : *tracks)
                     {
-                        if (count >= max) break;
+                        if (!RegistrationManager::getInstance().isTrackAllowed(count)) break;
                         
                         if (auto* obj = t.getDynamicObject())
                         {
@@ -460,15 +535,20 @@ void PlaylistComponent::loadPlaylist()
                             else
                                 item.ensureTitle();
                             
-                            if (File(item.filePath).existsAsFile())
+                            // A playlist saved on another OS may hold paths this one can't even parse
+                            if (File::isAbsolutePath(item.filePath) && File(item.filePath).existsAsFile())
                             {
-                                item.volume = (float)obj->getProperty("vol");
+                                if (obj->hasProperty("vol")) item.volume = (float)obj->getProperty("vol");
                                 if (obj->hasProperty("pitch")) item.pitchSemitones = (int)obj->getProperty("pitch");
-                                item.playbackSpeed = (float)obj->getProperty("speed");
+                                if (obj->hasProperty("speed")) item.playbackSpeed = jlimit(0.1f, 2.1f, (float)obj->getProperty("speed"));
                                 item.transitionDelaySec = (int)obj->getProperty("delay");
                                 item.isCrossfade = (bool)obj->getProperty("xfade");
                                 playlist.push_back(item);
                                 count++;
+                            }
+                            else
+                            {
+                                numMissing++;
                             }
                         }
                     }
@@ -476,6 +556,10 @@ void PlaylistComponent::loadPlaylist()
                     rebuildList();
                     // Explicitly select first track after load
                     if (!playlist.empty()) selectTrack(0);
+
+                    if (numMissing > 0)
+                        NativeMessageBox::showMessageBoxAsync(AlertWindow::WarningIcon, "Missing Files",
+                            String(numMissing) + " track(s) were skipped because the media file was not found on this computer.");
                 }
             }
             else

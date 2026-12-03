@@ -33,6 +33,7 @@ public:
     bool prepareToPlay(int samplesPerBlock, double sampleRate);
     void releaseResources();
     bool loadFile(const juce::String& path);
+    void unload();
     void play();
     void pause();
     void stop();

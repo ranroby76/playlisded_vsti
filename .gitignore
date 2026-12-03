@@ -24,3 +24,6 @@ vlc-3.0.21/
 # Ignore OS files
 .DS_Store
 Thumbs.db
+
+# Private tools
+license tool (private)/

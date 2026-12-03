@@ -187,6 +187,8 @@ void TrackBannerComponent::resized()
 
 void TrackBannerComponent::setPlaybackState(bool isCurrent, bool isAudioActive)
 {
+    if (isCurrentTrack == isCurrent && isAudioPlaying == isAudioActive) return;
+
     isCurrentTrack = isCurrent;
     isAudioPlaying = isAudioActive;
     playSelectionButton.setActive(isCurrent);

@@ -15,7 +15,8 @@
 #include "MediaPage.h"
 #include "StyledSlider.h" 
 
-class MainComponent : public juce::Component
+class MainComponent : public juce::Component,
+                      public juce::FileDragAndDropTarget
 {
 public:
     MainComponent(AudioEngine& engine, IOSettingsManager& settings);
@@ -23,6 +24,12 @@ public:
 
     void paint(juce::Graphics& g) override;
     void resized() override;
+
+    // Media files or folders can be dropped anywhere on the plugin window
+    bool isInterestedInFileDrag(const juce::StringArray& files) override;
+    void fileDragEnter(const juce::StringArray& files, int x, int y) override;
+    void fileDragExit(const juce::StringArray& files) override;
+    void filesDropped(const juce::StringArray& files, int x, int y) override;
 
 private:
     AudioEngine& audioEngine;

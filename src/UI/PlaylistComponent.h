@@ -20,12 +20,16 @@ public:
     ~PlaylistComponent() override;
 
     void paint(juce::Graphics& g) override;
+    void paintOverChildren(juce::Graphics& g) override;
     void resized() override;
 
-    void addTrack(const juce::File& file);
+    // Adds files and/or folders, reporting anything that could not be added
+    void addFiles(const juce::Array<juce::File>& filesOrFolders);
+    void setDropHighlight(bool shouldHighlight);
     void playTrack(int index);
     void removeTrack(int index);
     void selectTrack(int index);
+    void showFreeModeMessage();
     void clearPlaylist();
     // Returns remaining wait time in seconds (or 0 if not waiting)
     int getWaitSecondsRemaining() const {
@@ -42,6 +46,10 @@ private:
     void savePlaylist();
     void loadPlaylist();
     void setDefaultFolder();
+    void browseForMedia();
+    void launchChooser(std::unique_ptr<juce::FileChooser> newChooser, int flags,
+                       std::function<void(const juce::FileChooser&)> onDone);
+    void syncWithEngine();
 
     AudioEngine& audioEngine;
     IOSettingsManager& ioSettings;
@@ -63,6 +71,10 @@ private:
     juce::TextButton clearButton;
     juce::TextButton saveButton;
     juce::TextButton loadButton;
+
+    // Kept as a member: an open chooser is dismissed safely if the editor closes first
+    std::unique_ptr<juce::FileChooser> chooser;
+    bool isDropHighlighted = false;
 
     juce::Viewport viewport;
     PlaylistListContainer listContainer;

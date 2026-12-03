@@ -73,7 +73,13 @@ private:
         if (!logDir.exists()) logDir.createDirectory();
         
         logFilePath = logDir.getChildFile("Playlisted_VST_Log.txt");
+        if (logFilePath.getSize() > 1024 * 1024) logFilePath.deleteFile();
+
+       #if JUCE_WINDOWS
+        logFile.open(logFilePath.getFullPathName().toWideCharPointer(), std::ios::out | std::ios::app);
+       #else
         logFile.open(logFilePath.getFullPathName().toStdString(), std::ios::out | std::ios::app);
+       #endif
         
         if (logFile.is_open()) {
             logFile << "\n=== NEW SESSION ===\n" << std::endl;

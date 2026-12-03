@@ -1,0 +1,90 @@
+# Compiles the macOS code and runs the end-to-end test. No signing, no notarization, no secrets.
+name: Test macOS
+
+on:
+  push:
+    branches: [ 'mac-test/**' ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test_mac:
+    runs-on: macos-14
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: brew install ninja ffmpeg
+
+      - name: Clone JUCE 8.0.12
+        run: git clone --depth 1 --branch 8.0.12 https://github.com/juce-framework/JUCE.git libs/JUCE
+
+      - name: Configure
+        run: |
+          cmake -B build_test -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=10.15 \
+            -DJUCE_DIR=libs/JUCE \
+            -DPLAYLISTED_ENABLE_VST3=OFF \
+            -DPLAYLISTED_ENABLE_AU=ON \
+            -DPLAYLISTED_ENABLE_CLAP=OFF \
+            -DPLAYLISTED_BUILD_TESTS=ON
+
+      - name: Build
+        run: cmake --build build_test --parallel 4
+
+      - name: Make media files
+        run: |
+          mkdir -p "$RUNNER_TEMP/media" && cd "$RUNNER_TEMP/media"
+          TONE="aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*440*t):s=44100:d=6"
+          ffmpeg -v error -f lavfi -i "$TONE" -c:a pcm_s24le tone.wav
+          ffmpeg -v error -f lavfi -i "$TONE" tone.aiff
+          ffmpeg -v error -f lavfi -i "$TONE" -b:a 192k tone.mp3
+          ffmpeg -v error -f lavfi -i "$TONE" -c:a aac tone.m4a
+          ffmpeg -v error -f lavfi -i "testsrc=d=6:r=25" -f lavfi -i "$TONE" -pix_fmt yuv420p -c:v libx264 -c:a aac tone.mp4
+          ffmpeg -v error -i tone.mp4 -c copy tone.mov
+          # A phone video: turned by a flag in the file. Then the same with its pixels really turned.
+          ffmpeg -v error -f lavfi -i "smptehdbars=s=640x360:d=3:r=25" -pix_fmt yuv420p -c:v libx264 -crf 10 flat.mp4
+          ffmpeg -v error -display_rotation 90 -i flat.mp4 -c copy turned.mp4
+          ffmpeg -v error -i turned.mp4 -pix_fmt yuv420p -c:v libx264 -crf 10 upright.mp4
+          for f in turned upright; do ffprobe -v error -show_entries stream=width,height:stream_side_data=rotation -of compact $f.mp4; done
+
+      - name: End-to-end test
+        run: |
+          APP=$(find build_test -name PlaylistedTest.app -type d | head -1)
+          M="$RUNNER_TEMP/media"
+          perl -e 'alarm 900; exec @ARGV' "$APP/Contents/MacOS/PlaylistedTest" \
+            --report "$RUNNER_TEMP/report.txt" --snapshot "$RUNNER_TEMP/snap.png" \
+            --turned "$M/turned.mp4" "$M/upright.mp4" \
+            "$M/tone.wav" "$M/tone.aiff" "$M/tone.mp3" "$M/tone.m4a" "$M/tone.mp4" "$M/tone.mov"
+
+      - name: Validate the AU
+        run: |
+          AU=$(find build_test -name Playlisted2.component -type d | head -1)
+          test -x "$AU/Contents/Resources/PlaylistedEngine.app/Contents/MacOS/PlaylistedEngine"
+          codesign --force --deep -s - "$AU"
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "$AU" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -v aumu Pl2d Fana
+
+      - name: Reports
+        if: always()
+        run: |
+          cat "$RUNNER_TEMP/report.txt" || true
+          find ~/Library -name "Playlisted*Log*" -exec sh -c 'echo "== $1"; tail -100 "$1"' _ {} \; 2>/dev/null || true
+          ls -t ~/Library/Logs/DiagnosticReports 2>/dev/null | head || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mac-test
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/snap.png
+            ~/Library/Logs/DiagnosticReports/*

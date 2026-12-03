@@ -6,7 +6,7 @@
 
 # 1. SETUP VARIABLES
 APP_NAME="Playlisted2"
-VERSION="2.0.0"
+VERSION="2.0.1"
 IDENTIFIER="com.fanan.playlisted2"
 
 # Paths to the CMake Build Artifacts (Matches build_pipeline.yml)

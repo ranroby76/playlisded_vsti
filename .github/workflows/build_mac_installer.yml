@@ -7,7 +7,7 @@ on:
 
 env:
   PLUGIN_NAME: "Playlisted2"
-  PLUGIN_VERSION: "2.0.0"
+  PLUGIN_VERSION: "2.0.1"
 
 jobs:
   build_mac:
@@ -136,9 +136,11 @@ jobs:
             find "$BUNDLE" -type d -name "*.framework" \
               -exec codesign --force --strict --options runtime --sign "$IDENTITY" --timestamp {} \;
 
-            if [ -f "$BUNDLE/Contents/Resources/PlaylistedEngine" ]; then
-              codesign --force --strict --options runtime --sign "$IDENTITY" --timestamp "$BUNDLE/Contents/Resources/PlaylistedEngine"
+            # The engine app is embedded in every plugin bundle. Without it nothing can play.
+            if [ ! -x "$BUNDLE/Contents/Resources/PlaylistedEngine.app/Contents/MacOS/PlaylistedEngine" ]; then
+              echo "❌ PlaylistedEngine.app is missing from $NAME"; exit 1
             fi
+            codesign --force --strict --options runtime --sign "$IDENTITY" --timestamp "$BUNDLE/Contents/Resources/PlaylistedEngine.app"
 
             # Sign outer bundle
             codesign --force --strict --options runtime --sign "$IDENTITY" --timestamp "$BUNDLE"

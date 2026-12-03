@@ -1,11 +1,13 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "RegistrationManager.h"
 
 PlaylistedAudioProcessor::PlaylistedAudioProcessor()
 #ifndef JucePlugin_PreferredChannelConfigurations
      : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true))
 #endif
 {
+    RegistrationManager::getInstance().checkRegistration();
 }
 
 PlaylistedAudioProcessor::~PlaylistedAudioProcessor() {}
@@ -46,7 +48,8 @@ void PlaylistedAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, j
 
 bool PlaylistedAudioProcessor::hasEditor() const { return true; }
 
-juce::AudioProcessorEditor* PlaylistedAudioProcessor::createEditor() { 
+juce::AudioProcessorEditor* PlaylistedAudioProcessor::createEditor() {
+    audioEngine.ensureEngineRunning();
     return new PlaylistedProcessorEditor (*this);
 }
 

@@ -8,10 +8,8 @@
     - Windows: Uses VLCMediaPlayer_Desktop (Direct HWND Rendering)
     - macOS: Uses NativeMediaPlayer_Apple (AVFoundation Image Extraction)
     
-    ADDED: Heartbeat watchdog - auto-quit if plugin stops responding
-    FIX: Engine reads DAW sample rate from IPC and reconfigures VLC accordingly.
-    FIX: Faster audio pump loop (1ms instead of 2ms) to reduce underruns.
-    FIX: OpenGL-accelerated video rendering on macOS for smooth playback.
+    Started by the plugin as:  PlaylistedEngine --ipc <session file>
+    One engine per plugin instance; it quits when that plugin stops beating.
 
   ==============================================================================
 */
@@ -24,6 +22,7 @@
 #include "IPC/SharedMemoryManager.h"
 #include <fstream>
 
+
 // --- PLATFORM INCLUDES ---
 #if JUCE_WINDOWS
     #include "engine/VLCMediaPlayer_Desktop.h"
@@ -31,19 +30,32 @@
 #elif JUCE_MAC
     #include "engine/NativeMediaPlayer_Apple.h"
     using PlatformPlayer = NativeMediaPlayer_Apple;
+    void keepProcessResponsive();
 #endif
 
-void logToDesktop(const juce::String& text)
+// Never on the Desktop: that makes macOS ask the user for permission, and clutters it
+static void logEngine(const juce::String& text)
 {
-    auto desktop = juce::File::getSpecialLocation(juce::File::userDesktopDirectory);
-    auto logFile = desktop.getChildFile("OnStage_EngineLog.txt");
-    
-    std::ofstream stream(logFile.getFullPathName().toStdString(), std::ios::app);
-    if (stream.is_open())
+    static const auto logFile = []
     {
-        auto time = juce::Time::getCurrentTime().toString(true, true, true, true);
-        stream << "[" << time.toStdString() << "] " << text.toStdString() << std::endl;
-    }
+        auto dir = juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+                       .getChildFile("Playlisted").getChildFile("Logs");
+        dir.createDirectory();
+
+        auto f = dir.getChildFile("Playlisted_Engine_Log.txt");
+        if (f.getSize() > 1024 * 1024) f.deleteFile();
+        return f;
+    }();
+
+   #if JUCE_WINDOWS
+    std::ofstream stream(logFile.getFullPathName().toWideCharPointer(), std::ios::app);
+   #else
+    std::ofstream stream(logFile.getFullPathName().toStdString(), std::ios::app);
+   #endif
+
+    if (stream.is_open())
+        stream << "[" << juce::Time::getCurrentTime().toString(true, true, true, true).toStdString() << "] "
+               << text.toStdString() << std::endl;
 }
 
 // ==============================================================================
@@ -67,7 +79,7 @@ public:
         glContext.setComponentPaintingEnabled(false); // We handle all rendering in GL
         glContext.attachTo(*this);
         
-        logToDesktop("VideoComponent: OpenGL context attached");
+        logEngine("VideoComponent: OpenGL context attached");
     }
     
     ~VideoComponent() override
@@ -83,31 +95,33 @@ public:
 
     void timerCallback() override 
     {
-        if (player && player->isPlaying()) 
+        if (player == nullptr) return;
+
+        // Also while paused or stopped: a seek must still move the picture
+        auto newFrame = player->getCurrentVideoFrame();
+
+        if (newFrame.getPixelData().get() == shownFrame.getPixelData().get())
         {
-            juce::Image newFrame = player->getCurrentVideoFrame();
-            if (newFrame.isValid())
-            {
-                // Thread-safe swap of the pending frame
-                const juce::ScopedLock sl(frameLock);
-                pendingFrame = newFrame;
-                hasNewFrame = true;
-            }
-            // Trigger an OpenGL repaint
-            glContext.triggerRepaint();
+            if (++idleTicks % 15 == 0) glContext.triggerRepaint(); // window resized, shown again...
+            return;
         }
-        else if (player && !player->isPlaying())
+
+        shownFrame = newFrame;
+
         {
-            // Still trigger repaint to show last frame / idle state
-            glContext.triggerRepaint();
+            const juce::ScopedLock sl(frameLock);
+            pendingFrame = newFrame;
+            hasNewFrame = true;
         }
+
+        glContext.triggerRepaint();
     }
     
     // --- OpenGLRenderer callbacks ---
     
     void newOpenGLContextCreated() override
     {
-        logToDesktop("VideoComponent: OpenGL context created");
+        logEngine("VideoComponent: OpenGL context created");
         textureID = 0;
         textureWidth = 0;
         textureHeight = 0;
@@ -115,7 +129,7 @@ public:
     
     void openGLContextClosing() override
     {
-        logToDesktop("VideoComponent: OpenGL context closing");
+        logEngine("VideoComponent: OpenGL context closing");
         if (textureID != 0)
         {
             juce::gl::glDeleteTextures(1, &textureID);
@@ -129,18 +143,26 @@ public:
         
         // Check for new frame and upload to texture
         juce::Image frameToUpload;
+        bool frameChanged = false;
         {
             const juce::ScopedLock sl(frameLock);
             if (hasNewFrame)
             {
                 frameToUpload = pendingFrame;
                 hasNewFrame = false;
+                frameChanged = true;
             }
         }
         
         if (frameToUpload.isValid())
         {
             uploadTexture(frameToUpload);
+        }
+        else if (frameChanged && textureID != 0)
+        {
+            // Nothing to show any more (audio file loaded): back to black
+            glDeleteTextures(1, &textureID);
+            textureID = 0;
         }
         
         // Get actual pixel dimensions (retina-aware)
@@ -203,6 +225,8 @@ public:
         }
     }
     
+    void resized() override { glContext.triggerRepaint(); }
+
     // Fallback paint — only called if OpenGL fails to attach
     void paint(juce::Graphics& g) override 
     { 
@@ -242,7 +266,7 @@ private:
             textureWidth = w;
             textureHeight = h;
             
-            logToDesktop("VideoComponent: Created GL texture " + juce::String(w) + "x" + juce::String(h));
+            logEngine("VideoComponent: Created GL texture " + juce::String(w) + "x" + juce::String(h));
         }
         else
         {
@@ -263,6 +287,8 @@ private:
     juce::OpenGLContext glContext;
     juce::CriticalSection frameLock;
     juce::Image pendingFrame;
+    juce::Image shownFrame; // message thread
+    int idleTicks = 0;
     bool hasNewFrame = false;
     
     GLuint textureID = 0;
@@ -305,7 +331,7 @@ public:
         setVisible(true);
         toFront(true);
         
-        logToDesktop("VideoWindow created and set visible");
+        logEngine("VideoWindow created and set visible");
     }
     
     void* getNativeHandle()
@@ -321,7 +347,7 @@ public:
         if (videoComp) 
         {
             videoComp->setPlayer(player);
-            logToDesktop("VideoWindow: Player bound to VideoComponent (OpenGL)");
+            logEngine("VideoWindow: Player bound to VideoComponent (OpenGL)");
         }
         #else
         juce::ignoreUnused(player);
@@ -331,6 +357,14 @@ public:
     void closeButtonPressed() override { 
         setVisible(false);
     }
+
+    void visibilityChanged() override
+    {
+        juce::DocumentWindow::visibilityChanged();
+        if (onVisibilityChange) onVisibilityChange(isVisible());
+    }
+
+    std::function<void(bool)> onVisibilityChange;
 
 private:
     VideoComponent* videoComp = nullptr;
@@ -367,13 +401,13 @@ public:
         if (newRate == currentSampleRate || newRate < 8000) return;
         
         currentSampleRate = newRate;
-        logToDesktop("SingleDeckPlayer: Reconfiguring to DAW sample rate: " + juce::String(newRate));
+        logEngine("SingleDeckPlayer: Reconfiguring to DAW sample rate: " + juce::String(newRate));
         player.prepareToPlay(512, (double)newRate);
     }
     
     int getCurrentSampleRate() const { return currentSampleRate; }
 
-    void load(const juce::String& path, float vol, float rate)
+    bool load(const juce::String& path, float vol, float rate)
     {
         player.stop();
         
@@ -382,29 +416,32 @@ public:
             player.setWindowHandle(window->getNativeHandle());
         #endif
 
-        logToDesktop("SingleDeckPlayer: Loading file: " + path);
+        logEngine("SingleDeckPlayer: Loading file: " + path);
         
         bool loaded = player.loadFile(path);
         if (loaded)
         {
             player.setVolume(vol);
             player.setRate(rate);
-            logToDesktop("SingleDeckPlayer: File loaded successfully");
+            logEngine("SingleDeckPlayer: File loaded successfully");
         }
         else
         {
-            logToDesktop("SingleDeckPlayer: FAILED to load file!");
+            logEngine("SingleDeckPlayer: FAILED to load file!");
         }
+
+        return loaded;
+    }
+
+    void unload()
+    {
+        player.stop();
+        player.unload();
     }
 
     void play() { player.play(); }
     void pause() { player.pause(); }
     void stop() { player.stop(); }
-
-    void getNextAudioBlock(const juce::AudioSourceChannelInfo& info)
-    {
-        player.getNextAudioBlock(info);
-    }
 
     bool isPlaying() { return player.isPlaying(); }
     bool hasFinished() { return player.hasFinished(); }
@@ -415,13 +452,33 @@ public:
     void setRate(float r) { player.setRate(r); }
     void setPosition(float p) { player.setPosition(p); }
     
-    int getNumAudioSamplesAvailable() 
-    { 
-        #if JUCE_WINDOWS
-            return player.getNumAudioSamplesAvailable(); 
-        #else
-            return 4096; 
-        #endif
+    // The audio pump. VLC (Windows) delivers audio at its own pace, so whatever it has produced is
+    // passed on. The Apple player produces audio as fast as it is asked to, so it must only be asked
+    // to keep the ring topped up - otherwise it races through the file.
+    void pumpAudio(SharedMemoryManager& ipc, juce::AudioBuffer<float>& temp)
+    {
+        const int blockSize = temp.getNumSamples();
+        juce::AudioSourceChannelInfo info(&temp, 0, blockSize);
+
+       #if JUCE_WINDOWS
+        if (player.getNumAudioSamplesAvailable() >= blockSize)
+        {
+            temp.clear();
+            player.getNextAudioBlock(info);
+            ipc.pushAudio(temp.getArrayOfReadPointers(), 2, blockSize);
+        }
+       #else
+        const int target = juce::jlimit(4096, 32768, ipc.getDawBlockSize() * 3);
+
+        while (player.isPlaying() && ipc.getNumFramesQueued() < target)
+        {
+            temp.clear();
+            player.getNextAudioBlock(info);
+            if (!ipc.pushAudio(temp.getArrayOfReadPointers(), 2, blockSize)) break;
+        }
+
+        player.setOutputLatencySeconds((double)ipc.getNumFramesQueued() / (double)currentSampleRate);
+       #endif
     }
 
 private:
@@ -439,135 +496,129 @@ public:
     PlaylistedEngineApplication() : Thread("AudioPumpThread") {}
 
     const juce::String getApplicationName() override       { return "PlaylistedEngine"; }
-    const juce::String getApplicationVersion() override    { return "2.0.0"; }
-    bool moreThanOneInstanceAllowed() override             { return false; }
+    const juce::String getApplicationVersion() override    { return PLAYLISTED_VERSION; }
+    bool moreThanOneInstanceAllowed() override             { return true; } // one per plugin instance
     
-    void anotherInstanceStarted(const juce::String&) override
-    {
-        logToDesktop("Another instance attempted to start - showing existing window");
-        if (videoWin)
-        {
-            videoWin->setVisible(true);
-            if (videoWin->isMinimised()) videoWin->setMinimised(false);
-            videoWin->toFront(true);
-        }
-    }
-
     void initialise(const juce::String&) override
     {
-        logToDesktop("=== Engine Process Started (Single Deck Mode) ===");
-        
-        if (!ipc.initialize()) 
-        { 
-            logToDesktop("FATAL: IPC initialization failed!");
-            quit(); 
+        logEngine("=== Engine Process Started ===");
+
+        const auto args = getCommandLineParameterArray();
+        const auto sessionPath = args[args.indexOf(IPCConfig::CommandLineFlag) + 1].unquoted();
+
+        if (!args.contains(IPCConfig::CommandLineFlag)
+            || !juce::File::isAbsolutePath(sessionPath)
+            || !ipc.openSession(juce::File(sessionPath)))
+        {
+            logEngine("FATAL: no usable IPC session: " + sessionPath);
+            setApplicationReturnValue(1);
+            quit();
             return;
         }
-        
-        logToDesktop("IPC initialized successfully");
 
-        // FIX: Read DAW sample rate early and apply it
-        int dawRate = ipc.getDawSampleRate();
-        logToDesktop("DAW sample rate from IPC: " + juce::String(dawRate));
+       #if JUCE_MAC
+        keepProcessResponsive();
+       #endif
+
+        const int dawRate = ipc.getDawSampleRate();
+        logEngine("DAW sample rate from IPC: " + juce::String(dawRate));
 
         // Create video window on message thread
         videoWin = std::make_unique<VideoWindow>();
+        videoWin->onVisibilityChange = [this](bool visible) { videoWinVisible = visible; };
+        videoWinVisible = videoWin->isVisible();
         videoWin->toFront(true);
         
-        logToDesktop("VideoWindow created, binding player...");
+        logEngine("VideoWindow created, binding player...");
         
         // FIX: Configure player with DAW sample rate before binding
         player.reconfigureSampleRate(dawRate);
         player.setVideoWindow(videoWin.get());
 
-        logToDesktop("Starting audio pump thread...");
+        logEngine("Starting audio pump thread...");
         startThread(juce::Thread::Priority::highest);
+        ipc.setEngineRunning(true);
         
-        logToDesktop("Engine initialization complete");
+        logEngine("Engine initialization complete");
     }
 
     void shutdown() override
     {
-        logToDesktop("Engine shutting down...");
+        logEngine("Engine shutting down...");
         signalThreadShouldExit();
-        stopThread(2000);
+        stopThread(5000);
+        ipc.setEngineRunning(false); // lets the plugin know it must start a new one
+        player.setVideoWindow(nullptr);
         videoWin = nullptr;
-        logToDesktop("Engine shutdown complete");
+        logEngine("Engine shutdown complete");
     }
 
     void run() override
     {
-        const int blockSize = 512;
-        juce::AudioBuffer<float> tempBuffer(2, blockSize);
-        juce::AudioSourceChannelInfo info(&tempBuffer, 0, blockSize);
+        juce::AudioBuffer<float> tempBuffer(2, 512);
         int counter = 0;
-        
-        // Heartbeat watchdog - quit if no heartbeat for 10 seconds
-        const int heartbeatTimeoutFrames = 10 * 1000; // 10 seconds at 1ms loop
-        int framesSinceHeartbeat = 0;
-        
-        // FIX: Track sample rate changes from DAW
-        int lastKnownRate = player.getCurrentSampleRate();
+
+        const juce::uint32 heartbeatTimeoutMs = 15000;
+        auto lastPluginBeat = ipc.getPluginHeartbeat();
+        auto lastPluginBeatTime = juce::Time::getMillisecondCounter();
+
+        auto playToggles = ipc.getPlayToggleCount();
+        auto stops       = ipc.getStopCount();
+        auto showWindows = ipc.getShowWindowCount();
 
         while (!threadShouldExit())
         {
-            juce::String cmdJson = ipc.getNextCommand();
-            if (cmdJson.isNotEmpty()) 
+            for (auto cmdJson = ipc.getNextCommand(); cmdJson.isNotEmpty(); cmdJson = ipc.getNextCommand())
+                handleCommand(cmdJson);
+
+            // --- MIDI triggers from the plugin's audio thread ---
+            if (const auto n = ipc.getPlayToggleCount(); n != playToggles)
             {
-                if (cmdJson.contains("\"heartbeat\""))
-                {
-                    framesSinceHeartbeat = 0;
-                }
-                else
-                {
-                    handleCommand(cmdJson);
-                }
-            }
-            
-            framesSinceHeartbeat++;
-            
-            if (framesSinceHeartbeat > heartbeatTimeoutFrames)
-            {
-                logToDesktop("WATCHDOG: No heartbeat for 10 seconds - plugin likely terminated. Quitting engine.");
-                juce::MessageManager::callAsync([this]() {
-                    quit();
-                });
-                return;
+                playToggles = n;
+                if (player.isPlaying()) player.pause(); else player.play();
             }
 
-            // FIX: Check for sample rate changes from DAW (poll every ~500ms)
+            if (const auto n = ipc.getStopCount(); n != stops)
+            {
+                stops = n;
+                stopPlayer();
+            }
+
+            if (const auto n = ipc.getShowWindowCount(); n != showWindows)
+            {
+                showWindows = n;
+                showVideoWindow();
+            }
+
+            player.pumpAudio(ipc, tempBuffer);
+
+            if (counter % 8 == 0)
+            {
+                ipc.beatEngine();
+                publishStatus();
+            }
+
             if (counter % 500 == 0)
             {
-                int dawRate = ipc.getDawSampleRate();
-                if (dawRate != lastKnownRate && dawRate > 1000)
+                player.reconfigureSampleRate(ipc.getDawSampleRate()); // does nothing if unchanged
+
+                const auto beat = ipc.getPluginHeartbeat();
+                const auto now = juce::Time::getMillisecondCounter();
+
+                if (beat != lastPluginBeat)
                 {
-                    logToDesktop("DAW sample rate changed: " + juce::String(lastKnownRate) + " -> " + juce::String(dawRate));
-                    player.reconfigureSampleRate(dawRate);
-                    lastKnownRate = dawRate;
+                    lastPluginBeat = beat;
+                    lastPluginBeatTime = now;
+                }
+                else if (now - lastPluginBeatTime > heartbeatTimeoutMs)
+                {
+                    logEngine("WATCHDOG: the plugin stopped responding. Quitting engine.");
+                    juce::MessageManager::callAsync([this] { quit(); });
+                    return;
                 }
             }
 
-            // Audio Pumping
-            if (player.getNumAudioSamplesAvailable() >= blockSize)
-            {
-                tempBuffer.clear();
-                player.getNextAudioBlock(info);
-                ipc.pushAudio(tempBuffer.getArrayOfReadPointers(), 2, blockSize);
-            }
-
-            if (counter++ % 8 == 0)
-            {
-                bool isWinOpen = (videoWin && videoWin->isVisible());
-                ipc.setEngineStatus(
-                    player.isPlaying(), 
-                    player.hasFinished(),
-                    isWinOpen,
-                    player.getPosition(), 
-                    player.getLengthMs()
-                );
-            }
-            
-            // FIX: 1ms pump loop for tighter audio delivery
+            ++counter;
             wait(1);
         }
     }
@@ -579,47 +630,61 @@ private:
         if (!var.isObject()) return;
         juce::String type = var["type"];
         
-        logToDesktop("Received command: " + type);
-        
         if (type == "load") {
-            juce::String path = var["path"];
-            float vol = var.hasProperty("vol") ? (float)var["vol"] : 1.0f;
-            float rate = var.hasProperty("speed") ? (float)var["speed"] : 1.0f;
-            
-            player.load(path, vol, rate);
-            juce::MessageManager::callAsync([this]() {
-                if (videoWin && !videoWin->isVisible()) {
-                    videoWin->setVisible(true);
-                    videoWin->toFront(true);
-                }
-            });
+            const juce::String path = var["path"];
+            const float vol = var.hasProperty("vol") ? (float)var["vol"] : 1.0f;
+            const float rate = var.hasProperty("speed") ? (float)var["speed"] : 1.0f;
+
+            const bool ok = player.load(path, vol, rate);
+            ipc.requestFlush();
+            publishStatus();
+            ipc.setLoadResult((uint32_t)(juce::int64)var["id"], ok);
+            showVideoWindow(false);
         }
+        else if (type == "unload") { player.unload(); ipc.requestFlush(); publishStatus(); }
         else if (type == "play")  { player.play(); }
         else if (type == "pause") { player.pause(); }
-        else if (type == "stop")  { player.stop(); }
-        else if (type == "seek")  { player.setPosition((float)var["pos"]); }
+        else if (type == "stop")  { stopPlayer(); }
+        else if (type == "seek")  { player.setPosition((float)var["pos"]); ipc.requestFlush(); }
         else if (type == "volume"){ player.setVolume((float)var["val"]); }
         else if (type == "rate")  { player.setRate((float)var["val"]); }
-        else if (type == "show_window") {
-            juce::MessageManager::callAsync([this]() {
-                if (videoWin) {
-                    if (videoWin->isMinimised()) videoWin->setMinimised(false);
-                    videoWin->setVisible(true);
-                    videoWin->toFront(true);
-                    logToDesktop("show_window: Window shown and brought to front");
-                }
-            });
-        }
+        else if (type == "show_window") { showVideoWindow(); }
         else if (type == "quit") {
-            logToDesktop("Received quit command from plugin");
-            juce::MessageManager::callAsync([this]() {
-                quit();
-            });
+            logEngine("Received quit command from plugin");
+            juce::MessageManager::callAsync([this] { quit(); });
         }
+    }
+
+    void stopPlayer()
+    {
+        player.stop();
+        ipc.requestFlush();
+    }
+
+    void publishStatus()
+    {
+        ipc.setEngineStatus(player.isPlaying(),
+                            player.hasFinished(),
+                            videoWinVisible.load(),
+                            player.getPosition(),
+                            player.getLengthMs());
+    }
+
+    void showVideoWindow(bool evenIfAlreadyVisible = true)
+    {
+        juce::MessageManager::callAsync([this, evenIfAlreadyVisible]
+        {
+            if (videoWin == nullptr || (videoWin->isVisible() && !evenIfAlreadyVisible)) return;
+
+            if (videoWin->isMinimised()) videoWin->setMinimised(false);
+            videoWin->setVisible(true);
+            videoWin->toFront(true);
+        });
     }
 
     SharedMemoryManager ipc { SharedMemoryManager::Mode::Engine_Server };
     SingleDeckPlayer player;
     std::unique_ptr<VideoWindow> videoWin;
+    std::atomic<bool> videoWinVisible { false };
 };
 START_JUCE_APPLICATION(PlaylistedEngineApplication)

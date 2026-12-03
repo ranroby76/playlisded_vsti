@@ -211,6 +211,13 @@ bool VLCMediaPlayer_Desktop::loadFile(const juce::String& path)
     return true;
 }
 
+// Without this VLC would play the old media again on the next play()
+void VLCMediaPlayer_Desktop::unload()
+{
+    stop();
+    if (m_mediaPlayer) libvlc_media_player_set_media(m_mediaPlayer, nullptr);
+}
+
 void VLCMediaPlayer_Desktop::play()
 {
     if (m_mediaPlayer) libvlc_media_player_play(m_mediaPlayer);
