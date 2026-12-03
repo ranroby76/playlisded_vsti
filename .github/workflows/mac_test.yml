@@ -86,8 +86,8 @@ jobs:
           cd "$RUNNER_TEMP" && touch report.txt auval.txt
           cat report.txt
           echo "::notice title=Test::$(uname -m), macOS $(sw_vers -productVersion): $(grep -c "  PASS " report.txt) passed, $(grep -c "  FAIL " report.txt) failed. auval: $(grep -c "AU VALIDATION SUCCEEDED" auval.txt) success"
-          echo "::notice title=Report::$(perl -0pe 's/%/%25/g; s///g; s/
-/%0A/g' report.txt)"
+          echo "::notice title=Report::$(sed 's/%/%25/g' report.txt | awk '{printf "%s%%0A", $0}')"
+          echo "::notice title=auval::$(tail -40 auval.txt | sed 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
           find ~/Library -name "Playlisted*Log*" -exec sh -c 'echo "== $1"; tail -100 "$1"' _ {} \; 2>/dev/null || true
           ls -t ~/Library/Logs/DiagnosticReports 2>/dev/null | head || true
 
